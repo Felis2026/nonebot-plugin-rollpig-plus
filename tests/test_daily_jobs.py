@@ -1190,6 +1190,33 @@ class DailyReportDeliveryTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(result, (True, False, retry_at, "retry"))
 
+    def test_retryable_daily_report_send_failure_supports_napcat_and_llbot_highway(self) -> None:
+        retryable_messages = (
+            "rich media transfer failed",
+            "[Highway] httpUpload Error uploading block at offset 0: ECONNRESET",
+            "HTTP Upload failed with code 100",
+            "HTTP Upload seg retCode=1001",
+            "HTTP Upload rejected: server busy",
+            "HTTP Upload response head is not a valid proto",
+        )
+        for msg in retryable_messages:
+            with self.subTest(msg=msg):
+                self.assertTrue(
+                    jobs._is_retryable_daily_report_send_failure(
+                        ActionFailed(status="failed", retcode=1200, message=msg)
+                    )
+                )
+        self.assertFalse(
+            jobs._is_retryable_daily_report_send_failure(
+                ActionFailed(status="failed", retcode=1200, message="send timeout")
+            )
+        )
+        self.assertFalse(
+            jobs._is_retryable_daily_report_send_failure(
+                RuntimeError("rich media transfer failed")
+            )
+        )
+
     async def test_disabled_group_is_rechecked_before_claim_side_effects(self) -> None:
         claim = DailyReportDeliveryClaim(
             "2026-08-26",

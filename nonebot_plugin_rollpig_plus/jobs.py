@@ -872,8 +872,20 @@ def _daily_report_error_summary(error: Exception) -> str:
     return f"{type(error).__name__}: {error}"[:DAILY_REPORT_ERROR_MAX_LENGTH]
 
 
+_RETRYABLE_RICH_MEDIA_ERROR_MARKERS = (
+    # NapCat 富媒体传输失败
+    "rich media transfer failed",
+    # LLBot (direct 模式) Highway 富媒体上传阶段失败（均发生在发送群消息之前）
+    "[highway] httpupload error",
+    "http upload failed with code",
+    "http upload seg retcode=",
+    "http upload rejected:",
+    "http upload response head is not a valid proto",
+)
+
+
 def _is_retryable_daily_report_send_failure(error: Exception) -> bool:
-    """只把 NapCat 明确返回的富媒体传输失败视为确认未发送。"""
+    """只把协议端明确返回的富媒体上传/传输失败视为确认未发送。"""
 
     if not isinstance(error, ActionFailed):
         return False
@@ -881,7 +893,7 @@ def _is_retryable_daily_report_send_failure(error: Exception) -> bool:
         str(error.info.get(key) or "")
         for key in ("message", "wording", "msg", "errMsg", "error")
     ).casefold()
-    return "rich media transfer failed" in details
+    return any(marker in details for marker in _RETRYABLE_RICH_MEDIA_ERROR_MARKERS)
 
 
 def _daily_report_retry_status(
