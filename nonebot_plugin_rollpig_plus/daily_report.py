@@ -796,11 +796,42 @@ def _build_timeline_candidates(
     return candidates
 
 
+def _is_valid_timeline_candidate(
+    kind: TimelineKind,
+    events: Sequence[NormalizedDailyEvent],
+    anchor_event: NormalizedDailyEvent | None,
+) -> bool:
+    """移除头条事件后重新校验候选链成立条件，避免引言与剩余事件矛盾。"""
+
+    if len(events) < 2:
+        return False
+    if kind == "mutual":
+        directions = {
+            (event.attacker_id, event.target_id)
+            for event in events
+            if event.attacker_id and event.target_id and event.attacker_id != event.target_id
+        }
+        return len(directions) >= 2
+    if kind == "personal_turn":
+        if len(events) < 3:
+            return False
+        results = {event.result_kind for event in events}
+        mixes_reservation = any(event.is_reservation for event in events) and any(
+            not event.is_reservation for event in events
+        )
+        return len(results) > 1 or mixes_reservation
+    if kind == "reservation_followup":
+        return anchor_event is not None and any(
+            event.event_id == anchor_event.event_id for event in events
+        )
+    return True
+
+
 def select_timeline(
     events: Sequence[NormalizedDailyEvent],
     headline: HeadlineSelection | None,
 ) -> TimelineSelection | None:
-    """选择唯一事件链；先移除头条原事件，不足两段的候选直接作废。"""
+    """选择唯一事件链；先移除头条原事件，并复核剩余事件是否仍满足候选类型。"""
 
     headline_event_id = headline.event.event_id if headline else ""
     candidates: list[_TimelineCandidate] = []
@@ -808,7 +839,7 @@ def select_timeline(
         remaining = tuple(
             event for event in candidate.events if event.event_id != headline_event_id
         )
-        if len(remaining) >= 2:
+        if _is_valid_timeline_candidate(candidate.kind, remaining, candidate.anchor_event):
             candidates.append(
                 _TimelineCandidate(
                     candidate.kind,

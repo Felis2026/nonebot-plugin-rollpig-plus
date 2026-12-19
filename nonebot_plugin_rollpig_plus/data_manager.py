@@ -670,8 +670,8 @@ class PigDataManager:
         """在预约事务已有锁的情况下消费普通充能，避免二次加锁。"""
 
         cooldown, charge_max = _normalize_charge_settings(cooldown_seconds, max_charges)
-        usage = self.data.setdefault("usage", {})
-        raw_state = usage.get(user_id, 0)
+        usage = self.data.get("usage")
+        raw_state = usage.get(user_id, 0) if isinstance(usage, dict) else 0
         if isinstance(raw_state, dict):
             charges = _safe_int(raw_state.get("roast_charges"), 0)
             updated_ts = float(raw_state.get("roast_charge_updated_ts") or now)
@@ -716,15 +716,24 @@ class PigDataManager:
     def _sync_save(self):
         """同步原子写（仅用于启动期迁移，运行期写操作应使用 _atomic_save）。"""
         self._ensure_writable()
-        tmp = self.file.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
-        self._rotate_backups()
-        tmp.replace(self.file)
+        tmp = self.file.with_name(f"{self.file.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+            self._rotate_backups()
+            tmp.replace(self.file)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     async def _atomic_save(self):
-        """异步原子写：把 JSON 序列化和磁盘 IO 放到线程，避免阻塞 NoneBot 事件循环。"""
-        # 调用方仍在 self._lock 临界区内等待写入完成；这里只是把同步文件 IO 挪出事件循环。
-        await asyncio.to_thread(self._sync_save)
+        """异步原子写：屏蔽取消直到写线程结束，防止临时文件冲突或半截写入。"""
+        self._ensure_writable()
+        writing = asyncio.create_task(asyncio.to_thread(self._sync_save))
+        try:
+            await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            await writing
+            raise
 
     def _ensure_writable(self):
         if self._load_failed:
@@ -975,6 +984,7 @@ class PigDataManager:
             raise ValueError("每日抽取快照缺少基础结果或资源版本")
 
         async with self._lock:
+            self._ensure_writable()
             current_pig_id = self.data.get("history", {}).get(snapshot.date_str, {}).get(normalized_user_id)
             if str(current_pig_id or "") != snapshot.pig_id:
                 raise ValueError("每日抽取快照与 history 不一致")
@@ -1055,11 +1065,12 @@ class PigDataManager:
     def get_draw_state(self, user_id: str) -> DrawState:
         """返回用户图鉴成长状态；旧 collection 数据会按 copies=1 兜底聚合。"""
         user_id = str(user_id)
-        collection = self.data.setdefault("collection", {})
-        raw_collection = collection.get(user_id, [])
+        collection = self.data.get("collection")
+        raw_collection = collection.get(user_id, []) if isinstance(collection, dict) else []
         collection_ids = [str(pig_id) for pig_id in raw_collection] if isinstance(raw_collection, list) else []
 
-        raw_progress = self.data.setdefault("pig_progress", {}).get(user_id, {})
+        pig_progress = self.data.get("pig_progress")
+        raw_progress = pig_progress.get(user_id, {}) if isinstance(pig_progress, dict) else {}
         progress: dict[str, PigProgress] = {}
         if isinstance(raw_progress, dict):
             for pig_id, item in raw_progress.items():
@@ -1077,7 +1088,8 @@ class PigDataManager:
                 PigProgress(copies=1, growth_bonus=0, first_obtained_at=None),
             )
 
-        raw_state = self.data.setdefault("draw_state", {}).get(user_id, {})
+        draw_state = self.data.get("draw_state")
+        raw_state = draw_state.get(user_id, {}) if isinstance(draw_state, dict) else {}
         duplicate_streak = _safe_int(raw_state.get("duplicate_streak"), 0) if isinstance(raw_state, dict) else 0
         return DrawState(
             pig_ids=sorted(progress),
@@ -1201,6 +1213,7 @@ class PigDataManager:
     async def set_today_pig(self, user_id: str, pig_id: str, group_id: str = ""):
         """记录今日抽到的 pig_id，并同步将其写入图鉴（永久保留）。"""
         async with self._lock:
+            self._ensure_writable()
             today = rollpig_date_str()
             if today not in self.data["history"]:
                 self.data["history"][today] = {}
@@ -1228,6 +1241,7 @@ class PigDataManager:
     ) -> DailyRollResult:
         target_date = date_str or rollpig_date_str()
         async with self._lock:
+            self._ensure_writable()
             if makeup:
                 if target_date != rollpig_date_str(-1):
                     raise ValueError("只能补签昨天的小猪")
@@ -1283,6 +1297,7 @@ class PigDataManager:
 
         target_date = date_str or rollpig_date_str()
         async with self._lock:
+            self._ensure_writable()
             day_attempts = self.data.setdefault("unrolled_roast_attempts", {}).setdefault(target_date, {})
             count = max(0, _safe_int(day_attempts.get(user_id), 0)) + 1
             day_attempts[user_id] = count
@@ -1297,6 +1312,7 @@ class PigDataManager:
     ) -> bool:
         """通知 ID 随预约落盘并清理，重启后仍可回复加入。"""
         async with self._lock:
+            self._ensure_writable()
             raw = self._find_reservation_locked(reservation_id)
             if not raw or raw.get("group_id") != group_id or raw.get("date_str") != (date_str or rollpig_date_str()):
                 return False
@@ -1314,6 +1330,7 @@ class PigDataManager:
         """在同一把锁内定位、检查并加入，不创建预约、不消耗充能。"""
         target_date = date_str or rollpig_date_str()
         async with self._lock:
+            self._ensure_writable()
             reference = {"bot_id": bot_id, "message_id": message_id}
             raw = next((item for item in self.data.setdefault("roast_reservations", {}).values()
                         if isinstance(item, dict) and item.get("group_id") == group_id
@@ -1433,6 +1450,7 @@ class PigDataManager:
         attacker_id = str(attacker_id)
         target_id = str(target_id)
         async with self._lock:
+            self._ensure_writable()
             target_pig_id = self.data.setdefault("history", {}).get(target_date, {}).get(target_id)
             protected = self.is_protected(str(group_id), target_id, target_date)
             existing = self._find_pending_reservation_locked(target_date, str(group_id), target_id)
@@ -1527,6 +1545,7 @@ class PigDataManager:
         claimed: list[RoastReservation] = []
         waiting_notices: list[RoastReservation] = []
         async with self._lock:
+            self._ensure_writable()
             now = datetime.datetime.now(datetime.timezone.utc)
             reservations = self.data.setdefault("roast_reservations", {})
             for reservation_id, raw in reservations.items():
@@ -1590,6 +1609,7 @@ class PigDataManager:
     async def transition_roast_waiting_notice(self, reservation_id: str, claim_token: str, action: str) -> bool:
         """独立保存等待提示发送状态，已开炉或换 token 的提示不能继续发送。"""
         async with self._lock:
+            self._ensure_writable()
             raw = self._find_reservation_locked(reservation_id)
             notice = dict(raw.get("waiting_notice") or {}) if raw is not None else {}
             if (raw is None or raw.get("status") != "pending" or raw.get("date_str") != rollpig_date_str()
@@ -1611,12 +1631,15 @@ class PigDataManager:
     def has_owned_roast_reservations(self, delivery_bot_id: str, date_str: Optional[str] = None) -> bool:
         target_date = date_str or rollpig_date_str()
         now = datetime.datetime.now(datetime.timezone.utc)
+        reservations = self.data.get("roast_reservations")
+        if not isinstance(reservations, dict):
+            return False
         return any(
             isinstance(raw, dict)
             and _matches_reservation_claim_date(raw, target_date, now)
             and raw.get("delivery_bot_id") == str(delivery_bot_id)
             and raw.get("status") in {"pending", "ready", "processing", "prepared"}
-            for raw in self.data.setdefault("roast_reservations", {}).values()
+            for raw in reservations.values()
         )
 
     async def save_roast_reservation_outcome(
@@ -1630,6 +1653,7 @@ class PigDataManager:
         """原子固化结果并进入可恢复的 prepared；此时尚未调用外部发送接口。"""
 
         async with self._lock:
+            self._ensure_writable()
             raw = self._find_reservation_locked(reservation_id)
             if (
                 raw is None
@@ -1684,6 +1708,7 @@ class PigDataManager:
         """最终消息准备完成后进入不可自动重领的 sending。"""
 
         async with self._lock:
+            self._ensure_writable()
             raw = self._find_reservation_locked(reservation_id)
             if (
                 raw is None
@@ -1706,6 +1731,7 @@ class PigDataManager:
         """原子完成预约，并把对应日报事件与状态写入同一次 JSON 保存。"""
 
         async with self._lock:
+            self._ensure_writable()
             raw = self._find_reservation_locked(reservation_id)
             if (
                 raw is None
@@ -1732,6 +1758,7 @@ class PigDataManager:
         """发送开始前失败时放回 ready；已确定 outcome 会原样保留。"""
 
         async with self._lock:
+            self._ensure_writable()
             raw = self._find_reservation_locked(reservation_id)
             if (
                 raw is None
@@ -1759,6 +1786,7 @@ class PigDataManager:
 
         target_date = date_str or rollpig_date_str()
         async with self._lock:
+            self._ensure_writable()
             if self._mark_group_active_users_locked(target_date, str(group_id), user_ids):
                 await self._atomic_save()
 
@@ -1769,7 +1797,10 @@ class PigDataManager:
         cutoff_at: Optional[str] = None,
     ) -> set[str]:
         target_date = date_str or rollpig_date_str()
-        users = set(self._group_active_users_locked(target_date, str(group_id)))
+        all_days = self.data.get("group_daily_active_users")
+        day_map = all_days.get(target_date) if isinstance(all_days, dict) else None
+        raw_users = day_map.get(str(group_id)) if isinstance(day_map, dict) else None
+        users = {str(user_id) for user_id in raw_users if user_id} if isinstance(raw_users, list) else set()
         cutoff = _parse_utc_datetime(cutoff_at)
         if cutoff is None:
             return users
@@ -1799,6 +1830,7 @@ class PigDataManager:
         target_date = date_str or rollpig_date_str()
         now = datetime.datetime.fromtimestamp(float(now_ts or time.time()), tz=datetime.timezone.utc)
         async with self._lock:
+            self._ensure_writable()
             changed = False
             for raw in self.data.setdefault("roast_refill_requests", {}).values():
                 if not isinstance(raw, dict) or raw.get("group_id") != str(group_id):
@@ -1879,6 +1911,7 @@ class PigDataManager:
         now_value = time.time() if now_ts is None else float(now_ts)
         now = datetime.datetime.fromtimestamp(now_value, tz=datetime.timezone.utc)
         async with self._lock:
+            self._ensure_writable()
             raw = self._find_refill_locked(request_id)
             if raw is None:
                 return None
@@ -1905,11 +1938,18 @@ class PigDataManager:
         target_date = date_str or rollpig_date_str()
         now = datetime.datetime.fromtimestamp(float(now_ts or time.time()), tz=datetime.timezone.utc)
         async with self._lock:
-            for raw in self.data.setdefault("roast_refill_requests", {}).values():
+            refills = self.data.get("roast_refill_requests")
+            if not isinstance(refills, dict):
+                return None
+            for raw in refills.values():
                 if not isinstance(raw, dict) or raw.get("date_str") != target_date or raw.get("group_id") != str(group_id):
                     continue
-                if self._expire_refill_locked(raw, now):
-                    await self._atomic_save()
+                if raw.get("status") == "voting":
+                    expires_at = _parse_utc_datetime(raw.get("expires_at"))
+                    if expires_at is not None and expires_at <= now:
+                        self._ensure_writable()
+                        if self._expire_refill_locked(raw, now):
+                            await self._atomic_save()
                 if raw.get("status") == "voting":
                     return self._refill_from_raw(raw)
             return None
@@ -1921,6 +1961,7 @@ class PigDataManager:
         reason: str,
     ) -> bool:
         async with self._lock:
+            self._ensure_writable()
             raw = self._find_refill_locked(request_id)
             if raw is None or raw.get("status") != "voting":
                 return False
@@ -1948,6 +1989,7 @@ class PigDataManager:
         now = datetime.datetime.fromtimestamp(now_value, tz=datetime.timezone.utc)
         _, charge_max = _normalize_charge_settings(ROAST_COOLDOWN_SECONDS, max_charges)
         async with self._lock:
+            self._ensure_writable()
             raw = self._find_refill_locked(request_id)
             if raw is None:
                 return GroupRoastRefillCompleteResult(False, "missing")
@@ -2022,6 +2064,7 @@ class PigDataManager:
         if not group_id:
             return
         async with self._lock:
+            self._ensure_writable()
             target_date = date_str or rollpig_date_str()
             self._record_group_roll(target_date, group_id, user_id, pig_id)
             await self._atomic_save()
@@ -2037,6 +2080,7 @@ class PigDataManager:
     async def clean_old_history(self, days_to_keep: int = 14):
         """清理超过 days_to_keep 天的历史记录（不影响图鉴数据）。"""
         async with self._lock:
+            self._ensure_writable()
             today = rollpig_today()
             now = datetime.datetime.now(datetime.timezone.utc)
             history_dates_to_del = [
@@ -2159,8 +2203,8 @@ class PigDataManager:
         检查与扣减分离会重新引入 TOCTOU 竞态，因此不要在新代码中调用本函数。
         返回: (是否可用, 若不可用时的提示信息)
         """
-        usage = self.data.setdefault("usage", {})
-        raw_state = usage.get(user_id, 0)
+        usage = self.data.get("usage")
+        raw_state = usage.get(user_id, 0) if isinstance(usage, dict) else 0
         now = float(time.time())
         cooldown, max_charges = _normalize_charge_settings(ROAST_COOLDOWN_SECONDS, DEFAULT_ROAST_CHARGE_MAX)
 
@@ -2190,6 +2234,7 @@ class PigDataManager:
         now = float(now_ts or time.time())
         cooldown, charge_max = _normalize_charge_settings(cooldown_seconds, max_charges)
         async with self._lock:
+            self._ensure_writable()
             usage = self.data.setdefault("usage", {})
             raw_state = usage.get(user_id, 0)
             if isinstance(raw_state, dict):
@@ -2201,12 +2246,14 @@ class PigDataManager:
             charges, updated_ts = _recover_roast_charges(charges, updated_ts, now, cooldown, charge_max)
             if charges <= 0:
                 remaining = _next_charge_seconds(charges, updated_ts, now, cooldown, charge_max)
-                usage[user_id] = {
+                normalized_entry = {
                     "last_roast_ts": float(raw_state or 0) if not isinstance(raw_state, dict) else raw_state.get("last_roast_ts"),
                     "roast_charges": charges,
                     "roast_charge_updated_ts": updated_ts,
                 }
-                await self._atomic_save()
+                if raw_state != normalized_entry:
+                    usage[user_id] = normalized_entry
+                    await self._atomic_save()
                 return CooldownConsumeResult(
                     allowed=False,
                     remaining_seconds=remaining,
@@ -2236,6 +2283,7 @@ class PigDataManager:
     async def update_roast_usage(self, user_id: str):
         """Deprecated: 仅保留给旧调用兜底；新流程必须使用 consume_roast_usage() 原子扣减。"""
         async with self._lock:
+            self._ensure_writable()
             usage = self.data.setdefault("usage", {})
             now = time.time()
             usage[user_id] = {
@@ -2250,13 +2298,15 @@ class PigDataManager:
     def check_force_roast_usage(self, user_id: str) -> bool:
         """普通用户后门：每日仅 1 次，返回今日是否仍可用。"""
         today = rollpig_date_str()
-        if "force_usage" not in self.data or not isinstance(self.data["force_usage"], dict):
-            self.data["force_usage"] = {}
-        return self.data["force_usage"].get(user_id) != today
+        force_usage = self.data.get("force_usage")
+        if not isinstance(force_usage, dict):
+            return True
+        return force_usage.get(user_id) != today
 
     async def consume_force_roast_usage(self, user_id: str, date_str: Optional[str] = None) -> bool:
         target_date = date_str or rollpig_date_str()
         async with self._lock:
+            self._ensure_writable()
             usage = self.data.setdefault("force_usage", {})
             if usage.get(user_id) == target_date:
                 return False
@@ -2266,6 +2316,7 @@ class PigDataManager:
 
     async def update_force_roast_usage(self, user_id: str):
         async with self._lock:
+            self._ensure_writable()
             today = rollpig_date_str()
             self.data.setdefault("force_usage", {})[user_id] = today
             await self._atomic_save()
@@ -2449,6 +2500,7 @@ class PigDataManager:
         event_type: "success" / "escape" / "backfire" / "bot_backfire" / "self_roast"
         """
         async with self._lock:
+            self._ensure_writable()
             # 事件与加餐必须使用同一个业务日期，避免午夜切换时拆到两天。
             target_date = rollpig_date_str()
             event = RoastEvent(
@@ -2869,6 +2921,7 @@ class PigDataManager:
 
         terminal_statuses = {"sent", "skipped", "uncertain", "failed"}
         async with self._lock:
+            self._ensure_writable()
             deliveries = self.data.setdefault("daily_report_deliveries", {})
             changed = False
             for stored_date in tuple(deliveries):
@@ -2963,6 +3016,7 @@ class PigDataManager:
         """原子保存 Local 日报状态；sending 必须先落盘再允许调用 QQ 发送。"""
 
         async with self._lock:
+            self._ensure_writable()
             raw = (
                 self.data.setdefault("daily_report_deliveries", {})
                 .get(claim.date_str, {})
@@ -3072,7 +3126,12 @@ class PigDataManager:
                 return 0
             details = self.data.get("protection_details", {}).get(date_str, {}).get(group_id, {}).get(user_id, {})
             if daily_only and isinstance(details.get("source_levels"), dict):
-                return int(details["source_levels"].get("daily", 0))
+                sources = details["source_levels"]
+                if "daily" in sources:
+                    return min(5, max(0, int(sources["daily"] or 0)))
+                if "legacy" in sources and int(details.get("consecutive_days") or 0) > 0:
+                    return min(5, max(0, int(sources["legacy"] or 0)))
+                return 0
             return min(5, max(1, int(details.get("base_level") or 1)))
 
     def _sync_pending_protection_locked(self, date_str: str, group_id: str, user_id: str) -> None:
@@ -3105,6 +3164,7 @@ class PigDataManager:
         if any(not value or value[0] == "0" or not value.isascii() or not value.isdecimal() or len(value) > 20 for value in (group_id, user_id)):
             raise ValueError("group_id and user_id must be positive numeric IDs")
         async with self._lock:
+            self._ensure_writable()
             today = rollpig_date_str()
             if date_str is not None and date_str != today:
                 raise ValueError("protect_date must be today")
@@ -3141,6 +3201,7 @@ class PigDataManager:
         """替换指定群日的日报保护名单，保留手动来源与已有破防升级。"""
         target_date = protect_date or rollpig_date_str(1)
         async with self._lock:
+            self._ensure_writable()
             protected = self.data.setdefault("protected", {})
             day_map = protected.setdefault(target_date, {})
             normalized_ids = sorted({str(user_id) for user_id in user_ids if user_id})
@@ -3189,6 +3250,7 @@ class PigDataManager:
         """兼容旧接口：写入 legacy 全局保护名单。"""
         target_date = rollpig_date_str(1)
         async with self._lock:
+            self._ensure_writable()
             protected = self.data.setdefault("protected", {})
             day_map = protected.setdefault(target_date, {})
             day_map["__all__"] = sorted({str(user_id) for user_id in user_ids if user_id})
@@ -3197,6 +3259,7 @@ class PigDataManager:
     async def clean_old_events(self, days_to_keep: int = 7):
         """清理超过 days_to_keep 天的事件记录。"""
         async with self._lock:
+            self._ensure_writable()
             today = rollpig_today()
             events = self.data.get("daily_events", {})
             dates_to_del = [

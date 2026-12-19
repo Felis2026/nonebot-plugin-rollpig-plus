@@ -92,13 +92,18 @@ def _load_daily_report_switches() -> None:
     _daily_report_disabled_groups.difference_update(_daily_report_enabled_groups)
 
 
-def _save_daily_report_switches_sync() -> None:
+def _save_daily_report_switches_sync(
+    enabled_groups: set[str] | None = None,
+    disabled_groups: set[str] | None = None,
+) -> None:
     """原子写入公开版本地日报群开关文件；写一半崩溃时不会破坏旧文件。"""
 
+    enabled = _daily_report_enabled_groups if enabled_groups is None else enabled_groups
+    disabled = _daily_report_disabled_groups if disabled_groups is None else disabled_groups
     _DAILY_REPORT_SWITCH_FILE.parent.mkdir(parents=True, exist_ok=True)
     payload = {
-        "enabled_group_ids": sorted(_daily_report_enabled_groups),
-        "disabled_group_ids": sorted(_daily_report_disabled_groups),
+        "enabled_group_ids": sorted(enabled),
+        "disabled_group_ids": sorted(disabled),
     }
     tmp_file = _DAILY_REPORT_SWITCH_FILE.with_suffix(_DAILY_REPORT_SWITCH_FILE.suffix + ".tmp")
     tmp_file.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -119,16 +124,30 @@ def _get_local_daily_report_status(group_id: str | int) -> Optional[bool]:
 
 
 async def _set_local_daily_report_enabled(group_id: str, enabled: bool) -> None:
-    """写入公开版本地日报群开关；仅在没有外部控制器时使用。"""
+    """写入公开版本地日报群开关；磁盘保存成功后才更新内存状态。"""
 
+    global _daily_report_enabled_groups, _daily_report_disabled_groups
     async with _daily_report_switch_lock:
+        next_enabled = set(_daily_report_enabled_groups)
+        next_disabled = set(_daily_report_disabled_groups)
         if enabled:
-            _daily_report_enabled_groups.add(group_id)
-            _daily_report_disabled_groups.discard(group_id)
+            next_enabled.add(group_id)
+            next_disabled.discard(group_id)
         else:
-            _daily_report_disabled_groups.add(group_id)
-            _daily_report_enabled_groups.discard(group_id)
-        await asyncio.to_thread(_save_daily_report_switches_sync)
+            next_disabled.add(group_id)
+            next_enabled.discard(group_id)
+        writing = asyncio.create_task(
+            asyncio.to_thread(_save_daily_report_switches_sync, next_enabled, next_disabled)
+        )
+        try:
+            await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            await writing
+            _daily_report_enabled_groups = next_enabled
+            _daily_report_disabled_groups = next_disabled
+            raise
+        _daily_report_enabled_groups = next_enabled
+        _daily_report_disabled_groups = next_disabled
 
 
 def is_daily_report_default_enabled() -> bool:
@@ -243,13 +262,13 @@ def set_group_enable_checker(checker: Optional[Callable[[str], bool]]) -> None:
     _group_enable_checker = checker
 
 
-def _check_optional_group_switch(
+def _try_check_optional_group_switch(
     checker: Optional[Callable[[str], bool]],
     group_id: str,
     *,
     switch_name: str,
-) -> bool:
-    """统一处理可选群开关：未接控制系统默认开启，检查异常时按关闭处理。"""
+) -> Optional[bool]:
+    """检查可选群开关；未接入返回 True，外部检查器异常返回 None 便于区分瞬时故障与明确关闭。"""
     normalized_group_id = str(group_id or "").strip()
     if not normalized_group_id:
         return True
@@ -260,10 +279,25 @@ def _check_optional_group_switch(
     try:
         return bool(checker(normalized_group_id))
     except Exception as error:
-        # 一旦宿主项目主动挂了外部检查器，就说明它希望群开关生效。
-        # 这里若检查器本身异常，宁可按“关闭”处理，也不要意外把所有群放开。
         logger.warning(f"rollpig {switch_name} 检查失败: group={normalized_group_id} error={error}")
-        return False
+        return None
+
+
+def _check_optional_group_switch(
+    checker: Optional[Callable[[str], bool]],
+    group_id: str,
+    *,
+    switch_name: str,
+) -> bool:
+    """统一处理可选群开关：未接控制系统默认开启，检查异常时按关闭处理。"""
+    result = _try_check_optional_group_switch(checker, group_id, switch_name=switch_name)
+    # 宿主注册外部检查器后出现异常时按关闭处理，避免意外放开受控群。
+    return bool(result) if result is not None else False
+
+
+def try_check_group_rollpig_enabled(group_id: str) -> Optional[bool]:
+    """区分明确关闭（False）与外部群开关检查异常（None），供补偿队列决定是否保留记录。"""
+    return _try_check_optional_group_switch(_group_enable_checker, group_id, switch_name="群启用")
 
 
 def is_group_rollpig_enabled(group_id: str) -> bool:

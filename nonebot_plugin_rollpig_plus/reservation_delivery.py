@@ -12,10 +12,13 @@ from .store.cloud import CloudReservationUnsupportedError
 
 
 DELIVERY_CHECK_INTERVAL_SECONDS = 60.0
+OPPORTUNITY_CHECK_INTERVAL_SECONDS = 55.0
 _owned_bot_ids: set[str] = set()
 _retryable_bot_ids: set[str] = set()
 _last_check_by_bot: dict[str, float] = {}
 _tasks_by_bot: dict[str, asyncio.Task] = {}
+_owner_generation_by_bot: dict[str, int] = {}
+_pending_force_bots: set[str] = set()
 
 
 def register_owned_reservation(delivery_bot_id: str) -> None:
@@ -23,6 +26,7 @@ def register_owned_reservation(delivery_bot_id: str) -> None:
 
     if delivery_bot_id:
         bot_id = str(delivery_bot_id)
+        _owner_generation_by_bot[bot_id] = _owner_generation_by_bot.get(bot_id, 0) + 1
         _owned_bot_ids.add(bot_id)
         _retryable_bot_ids.discard(bot_id)
 
@@ -31,10 +35,11 @@ async def restore_owned_reservations(delivery_bot_id: str) -> None:
     """Bot 连接时恢复 owner；瞬时失败保留为可在后续指令上重试的未知状态。"""
 
     bot_id = str(delivery_bot_id)
+    seen_generation = _owner_generation_by_bot.get(bot_id, 0)
     try:
         if await store.has_owned_roast_reservations(bot_id):
             _owned_bot_ids.add(bot_id)
-        else:
+        elif _owner_generation_by_bot.get(bot_id, 0) == seen_generation:
             _owned_bot_ids.discard(bot_id)
         _retryable_bot_ids.discard(bot_id)
     except CloudReservationUnsupportedError:
@@ -55,9 +60,11 @@ async def _deliver_if_due(bot_id: str) -> None:
     now = time.monotonic()
     if bot_id not in _owned_bot_ids and bot_id not in _retryable_bot_ids:
         return
-    if now - _last_check_by_bot.get(bot_id, 0.0) < DELIVERY_CHECK_INTERVAL_SECONDS:
+    last_check = _last_check_by_bot.get(bot_id)
+    if last_check is not None and now - last_check < OPPORTUNITY_CHECK_INTERVAL_SECONDS:
         return
     _last_check_by_bot[bot_id] = now
+    seen_generation = _owner_generation_by_bot.get(bot_id, 0)
 
     try:
         # 增强版 claim 同时返回 has_owned；无论正常 Owner 还是启动恢复失败，
@@ -66,7 +73,7 @@ async def _deliver_if_due(bot_id: str) -> None:
         _retryable_bot_ids.discard(bot_id)
         if result.has_owned:
             _owned_bot_ids.add(bot_id)
-        else:
+        elif _owner_generation_by_bot.get(bot_id, 0) == seen_generation:
             _owned_bot_ids.discard(bot_id)
     except CloudReservationUnsupportedError:
         _owned_bot_ids.discard(bot_id)
@@ -84,10 +91,15 @@ def _finish_delivery_task(bot_id: str, task: asyncio.Task) -> None:
     if _tasks_by_bot.get(bot_id) is task:
         _tasks_by_bot.pop(bot_id, None)
     if task.cancelled():
+        _pending_force_bots.discard(bot_id)
         return
     error = task.exception()
     if error is not None:
         logger.error(f"rollpig 预约后台任务异常: bot={bot_id} error={error}")
+    if bot_id in _pending_force_bots:
+        _pending_force_bots.discard(bot_id)
+        if bot_id in _owned_bot_ids or bot_id in _retryable_bot_ids:
+            schedule_opportunistic_delivery(bot_id, force=True)
 
 
 def schedule_opportunistic_delivery(
@@ -111,6 +123,8 @@ def schedule_opportunistic_delivery(
         _last_check_by_bot.pop(bot_id, None)
     task = _tasks_by_bot.get(bot_id)
     if task is not None and not task.done():
+        if force:
+            _pending_force_bots.add(bot_id)
         return
     task = asyncio.create_task(_deliver_if_due(bot_id))
     _tasks_by_bot[bot_id] = task
@@ -131,6 +145,7 @@ def schedule_all_owned_deliveries(*, force: bool = False) -> None:
 async def shutdown_reservation_delivery_tasks() -> None:
     """NoneBot 退出时取消并收束预约后台任务。"""
 
+    _pending_force_bots.clear()
     tasks = list(_tasks_by_bot.values())
     for task in tasks:
         task.cancel()

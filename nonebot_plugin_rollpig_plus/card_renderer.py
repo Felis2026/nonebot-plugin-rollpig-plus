@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import zipfile
 from collections import OrderedDict
@@ -334,6 +335,22 @@ def _card_render_asset_signature() -> tuple[object, ...]:
     )
 
 
+@lru_cache(maxsize=8)
+def _read_font_bytes(font_path: str) -> bytes:
+    """仅供 Windows 非 ASCII 路径字体回退；同文件不同字号共享字节内容。"""
+
+    return Path(font_path).read_bytes()
+
+
+def load_truetype_font(font_path: Path | str, size: int) -> ImageFont.FreeTypeFont:
+    """加载 TrueType 或 OpenType 字体；Windows 非 ASCII 路径改走内存字节回退。"""
+
+    path_str = str(font_path)
+    if sys.platform == "win32" and not path_str.isascii():
+        return ImageFont.truetype(BytesIO(_read_font_bytes(path_str)), size=size)
+    return ImageFont.truetype(path_str, size=size)
+
+
 @lru_cache(maxsize=32)
 def _load_font(size: int, *, bold: bool = False) -> ImageFont.ImageFont:
     """加载指定字号字体；找不到中文字体时降级但不中断渲染。"""
@@ -342,7 +359,7 @@ def _load_font(size: int, *, bold: bool = False) -> ImageFont.ImageFont:
         if not font_path.exists():
             continue
         try:
-            return ImageFont.truetype(str(font_path), size=size)
+            return load_truetype_font(font_path, size=size)
         except Exception as error:
             logger.debug(f"RollPig Pillow 字体加载失败: path={font_path}, error={error}")
 
@@ -519,6 +536,48 @@ def _append_ellipsis_to_width(
     return f"{result}{ellipsis}" if result else ellipsis
 
 
+def _split_text_units(text: str) -> list[str]:
+    """将单个词拆成可安全断行的显示单元，保持 Emoji 簇完整。"""
+
+    if not text:
+        return []
+    spans = _emoji_spans(text)
+    if not spans:
+        return list(text)
+    units: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            units.extend(text[cursor:start])
+        units.append(text[start:end])
+        cursor = end
+    if cursor < len(text):
+        units.extend(text[cursor:])
+    return units
+
+
+def _split_oversized_token(
+    draw: ImageDraw.ImageDraw,
+    token: str,
+    font: ImageFont.ImageFont,
+    max_width: int,
+) -> list[str]:
+    """把超过单行宽度的连续词按显示单元切分，避免溢出画布。"""
+
+    pieces: list[str] = []
+    chunk = ""
+    for unit in _split_text_units(token):
+        candidate = f"{chunk}{unit}"
+        if chunk and _measure_text(draw, candidate, font) > max_width:
+            pieces.append(chunk)
+            chunk = unit
+        else:
+            chunk = candidate
+    if chunk:
+        pieces.append(chunk)
+    return pieces
+
+
 def _wrap_text_by_width(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -532,16 +591,24 @@ def _wrap_text_by_width(
     if not text:
         return []
 
+    tokens = _tokenize_text(text.replace("\r\n", "\n").replace("\r", "\n"))
     lines: list[str] = []
     current = ""
+    truncated = False
 
     def push_line(line: str) -> bool:
         lines.append(line.rstrip())
         return max_lines is not None and len(lines) >= max_lines
 
-    for token in _tokenize_text(text):
+    def has_remaining_content(start_index: int, leftover: str = "") -> bool:
+        if leftover.strip():
+            return True
+        return any(item != "\n" and item.strip() for item in tokens[start_index:])
+
+    for index, token in enumerate(tokens):
         if token == "\n":
             if push_line(current):
+                truncated = has_remaining_content(index + 1)
                 break
             current = ""
             continue
@@ -549,19 +616,34 @@ def _wrap_text_by_width(
         candidate = f"{current}{token}"
         if current and _measure_text(draw, candidate.rstrip(), font) > max_width:
             if push_line(current):
+                truncated = has_remaining_content(index)
                 break
-            current = token.lstrip()
+            current = ""
+            token = token.lstrip()
+            if not token:
+                continue
+
+        if not current and _measure_text(draw, token.rstrip(), font) > max_width:
+            pieces = _split_oversized_token(draw, token, font, max_width)
+            hit_limit = False
+            for piece_index, piece in enumerate(pieces[:-1]):
+                if push_line(piece):
+                    remaining_piece = "".join(pieces[piece_index + 1 :])
+                    truncated = has_remaining_content(index + 1, remaining_piece)
+                    hit_limit = True
+                    break
+            if hit_limit:
+                break
+            current = pieces[-1] if pieces else ""
             continue
-        current = candidate
+
+        current = f"{current}{token}"
     else:
         if current or not lines:
             push_line(current)
 
-    if max_lines is not None and len(lines) >= max_lines:
-        consumed = "".join(lines)
-        source_compact = text.replace("\n", "")
-        if len(consumed) < len(source_compact):
-            lines[-1] = _append_ellipsis_to_width(draw, lines[-1].rstrip(), font, max_width)
+    if truncated and lines:
+        lines[-1] = _append_ellipsis_to_width(draw, lines[-1].rstrip(), font, max_width)
 
     return lines
 

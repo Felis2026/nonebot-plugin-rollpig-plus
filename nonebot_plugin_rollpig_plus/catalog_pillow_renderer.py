@@ -910,9 +910,9 @@ def _load_font_bytes(font_path: str) -> bytes:
     return Path(font_path).read_bytes()
 
 
-@lru_cache(maxsize=2)
+@lru_cache(maxsize=32)
 def _load_font(font_path: str, size: int) -> ImageFont.FreeTypeFont:
-    """按平台选择直接文件或内存回退，并只缓存最常用的两个字号。"""
+    """按平台选择直接文件或内存回退，缓存常用字号避免单张图鉴反复重载字体。"""
 
     # Linux、Docker、WSL2 以及 Windows ASCII 路径都应直接交给 FreeType：
     # 它可利用文件映射/系统页缓存，不必把完整 CJK 字体复制到 Python 内存。

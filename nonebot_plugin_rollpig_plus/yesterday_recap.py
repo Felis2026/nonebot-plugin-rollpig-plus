@@ -744,11 +744,15 @@ async def build_yesterday_recap(
     aftereffect_text = ""
     if normalized_group_id:
         try:
-            if await recap_store.is_protected(
+            # 只有日报来源的保护由昨天被烤产生；手动发放和小猪自带的保护不写成昨日余波。
+            # 旧数据和旧 Cloud 没有来源字段时按日报保护处理，与当时只有日报保护的规则一致。
+            protect_date = (dt.date.fromisoformat(target_date) + dt.timedelta(days=1)).isoformat()
+            if await recap_store.get_protection_base_level(
                 normalized_group_id,
                 normalized_user_id,
-                date_str=rollpig_date_str(),
-            ):
+                protect_date,
+                daily_only=True,
+            ) > 0:
                 aftereffect_text = "昨天挨的烤没白挨：今天你在本群获得了一层保护，普通烤猪会被拦下。"
         except Exception as error:
             logger.warning(

@@ -337,6 +337,7 @@ async def send_rendered_pig(
     cache_final_card: bool = True,
     ex_level: int = 0,
     after_send: Callable[[], Awaitable[None]] | None = None,
+    failure_fallback_text: str = "",
 ) -> None:
     """渲染并发送卡片；固定卡缓存成品，烤猪动态文案只复用 GIF 源帧。"""
 
@@ -365,7 +366,10 @@ async def send_rendered_pig(
     except Exception as error:
         if appearance.applied_level <= 0:
             logger.error(f"图片渲染失败: pig_id={pig_id}, renderer=pillow, error={error}")
-            await matcher.finish("图片生成失败。")
+            if failure_fallback_text:
+                await matcher.finish(MessageSegment.reply(event.message_id) + failure_fallback_text)
+            else:
+                await matcher.finish("图片生成失败。")
             return
 
         # 差分是可选增强。文件在激活后损坏或被手动删除时，必须重试基础资源，
@@ -390,7 +394,10 @@ async def send_rendered_pig(
                 f"pig_id={pig_id}, renderer=pillow, variant_error={error}, "
                 f"fallback_error={fallback_error}"
             )
-            await matcher.finish("图片生成失败。")
+            if failure_fallback_text:
+                await matcher.finish(MessageSegment.reply(event.message_id) + failure_fallback_text)
+            else:
+                await matcher.finish("图片生成失败。")
             return
 
     # 差分图片存在但无法解码时，卡片已经回退到基础图片和基础文案；继续发送
@@ -472,6 +479,16 @@ async def finish_roast_outcome(
     )
     feed_text = build_daily_feed_roast_text(feed_result)
     if outcome.render_data:
+        fallback_parts = [
+            part.strip()
+            for part in (
+                outcome.extra_text,
+                str(outcome.render_data.get("description") or ""),
+                str(outcome.render_data.get("analysis") or ""),
+                feed_text,
+            )
+            if part and str(part).strip()
+        ]
         # 烤猪分析文案会随对象和结果变化；缓存最终成品会迅速挤满，故只复用 GIF 源帧。
         await send_rendered_pig(
             matcher,
@@ -480,6 +497,7 @@ async def finish_roast_outcome(
             extra_text=outcome.extra_text,
             trailing_text=feed_text,
             cache_final_card=False,
+            failure_fallback_text="\n".join(fallback_parts),
         )
         return
     text = outcome.plain_text

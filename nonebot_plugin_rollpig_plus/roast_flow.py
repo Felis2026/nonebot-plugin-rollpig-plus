@@ -240,6 +240,15 @@ def can_backfire_roast(attacker_pig: Optional[dict]) -> bool:
     )
 
 
+def ensure_food_pigs_available() -> None:
+    """在消耗烧烤额度前检查熟食配置可用，避免配置缺失导致白扣次数。"""
+    food_ids = get_food_pig_ids()
+    if not food_ids:
+        raise RoastFoodMissingError("熟食规则为空，请检查 pig_rules.json。")
+    if not any(food_id in pig_resource_manager.pig_map for food_id in food_ids):
+        raise RoastFoodMissingError("食材配置缺失，请检查 pig.json。")
+
+
 def pick_food_pig() -> dict:
     """随机取一个熟食模板；资源包规则缺失时显式报错，避免 handler 里散落判空。"""
     food_ids = get_food_pig_ids()

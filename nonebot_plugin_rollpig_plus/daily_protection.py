@@ -11,7 +11,20 @@ from nonebot.log import logger
 
 from .daily_report import NormalizedDailyEvent, normalize_daily_events
 from .roast_statistics import count_roasted_users
-from .runtime import ROLLPIG_TIMEZONE, is_group_rollpig_enabled, rollpig_now
+from .runtime import (
+    ROLLPIG_TIMEZONE,
+    is_group_rollpig_enabled,
+    is_group_rollpig_enabled as _runtime_is_group_rollpig_enabled,
+    rollpig_now,
+    try_check_group_rollpig_enabled,
+)
+
+
+def _check_group_enabled_state(group_id: str) -> bool | None:
+    """区分明确关群与检查器异常；is_group_rollpig_enabled 被替换时直接尊重其结果。"""
+    if is_group_rollpig_enabled is not _runtime_is_group_rollpig_enabled:
+        return bool(is_group_rollpig_enabled(group_id))
+    return try_check_group_rollpig_enabled(group_id)
 from .store.base import RollpigStore
 
 
@@ -168,18 +181,24 @@ class ProtectionRecoveryQueue:
             current = (now or rollpig_now()).astimezone(ROLLPIG_TIMEZONE)
             async with self._lock:
                 await self._load()
-                retained = {
-                    key: record for key, record in self._records.items()
-                    if record.protect_date >= current.date().isoformat()
-                    and is_group_rollpig_enabled(record.group_id)
-                }
+                retained = {}
+                due_keys = []
+                for key, record in self._records.items():
+                    if record.protect_date < current.date().isoformat():
+                        continue
+                    enabled = _check_group_enabled_state(record.group_id)
+                    if enabled is False:
+                        continue
+                    # 外部群开关检查瞬时异常时保留补偿记录，但本轮不执行写入。
+                    retained[key] = record
+                    if (
+                        enabled is True
+                        and record.attempt_count < len(PROTECTION_RECOVERY_DELAYS)
+                        and dt.datetime.fromisoformat(record.next_attempt_at) <= current
+                    ):
+                        due_keys.append(key)
                 if retained != self._records:
                     await self._save(retained)
-                due_keys = [
-                    key for key, record in self._records.items()
-                    if record.attempt_count < len(PROTECTION_RECOVERY_DELAYS)
-                    and dt.datetime.fromisoformat(record.next_attempt_at) <= current
-                ]
             for key in due_keys:
                 await self._recover_group(report_store, key, now=now)
 
@@ -193,8 +212,14 @@ class ProtectionRecoveryQueue:
             record = self._records.get(key)
             if record is None:
                 return
-            if record.protect_date < current.date().isoformat() or not is_group_rollpig_enabled(record.group_id):
+            if record.protect_date < current.date().isoformat():
                 await self._save({key_value: value for key_value, value in self._records.items() if key_value != key})
+                return
+            enabled = _check_group_enabled_state(record.group_id)
+            if enabled is False:
+                await self._save({key_value: value for key_value, value in self._records.items() if key_value != key})
+                return
+            if enabled is None:
                 return
             attempt = record.attempt_count + 1
             delay = PROTECTION_RECOVERY_DELAYS[min(attempt, len(PROTECTION_RECOVERY_DELAYS) - 1)]
@@ -222,8 +247,14 @@ class ProtectionRecoveryQueue:
 
             # 查询或写盘期间可能跨日、关群；保护补偿只补权益，不追溯已过期日期。
             current = (now or rollpig_now()).astimezone(ROLLPIG_TIMEZONE)
-            if record.protect_date < current.date().isoformat() or not is_group_rollpig_enabled(record.group_id):
+            if record.protect_date < current.date().isoformat():
                 await self.discard(record.date_str, record.group_id)
+                return
+            enabled = _check_group_enabled_state(record.group_id)
+            if enabled is False:
+                await self.discard(record.date_str, record.group_id)
+                return
+            if enabled is None:
                 return
             await report_store.replace_group_protections(
                 record.group_id, list(record.protected_ids), record.protect_date,
