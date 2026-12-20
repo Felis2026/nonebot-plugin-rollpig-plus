@@ -13,7 +13,7 @@ from nonebot.log import logger
 from nonebot.log import logger as nonebot_logger
 from nonebot.params import CommandArg, CommandWhitespace
 
-from .card_renderer import render_pig_card_image
+from .card_renderer import render_pig_card_image, resolve_pig_card_credits
 from .data_manager import LocalStoreUnavailableError
 from .resource_manager import pig_resource_manager
 from .runtime import is_group_rollpig_enabled, rollpig_date_str
@@ -336,6 +336,7 @@ async def send_rendered_pig(
     *,
     cache_final_card: bool = True,
     ex_level: int = 0,
+    show_credits: bool = False,
     after_send: Callable[[], Awaitable[None]] | None = None,
     failure_fallback_text: str = "",
 ) -> None:
@@ -352,15 +353,29 @@ async def send_rendered_pig(
     )
     name = render_data.get("name", "未知小猪")
     variant_fallback = False
+    credit_info = (
+        resolve_pig_card_credits(
+            render_data,
+            applied_ex_level=appearance.applied_level,
+            image_applied_level=appearance.image_applied_level,
+        )
+        if show_credits
+        else None
+    )
     payload_ready_at = time.perf_counter()
 
     try:
         render_started_at = time.perf_counter()
+        render_kwargs: dict[str, Any] = {
+            "cache_final_card": cache_final_card,
+            "require_avatar": uses_variant_image,
+        }
+        if credit_info is not None and not credit_info.is_empty:
+            render_kwargs["credit_info"] = credit_info
         render_result = await render_pig_card_image(
             render_data,
             avatar_file,
-            cache_final_card=cache_final_card,
-            require_avatar=uses_variant_image,
+            **render_kwargs,
         )
         render_finished_at = time.perf_counter()
     except Exception as error:
@@ -381,11 +396,22 @@ async def send_rendered_pig(
             f"applied={appearance.applied_level} error={error}"
         )
         try:
+            fallback_kwargs: dict[str, Any] = {
+                "cache_final_card": cache_final_card,
+                "require_avatar": False,
+            }
+            if show_credits:
+                fallback_credit_info = resolve_pig_card_credits(
+                    pig_data,
+                    applied_ex_level=0,
+                    image_applied_level=0,
+                )
+                if not fallback_credit_info.is_empty:
+                    fallback_kwargs["credit_info"] = fallback_credit_info
             render_result = await render_pig_card_image(
                 dict(pig_data),
                 appearance.base_image_path,
-                cache_final_card=cache_final_card,
-                require_avatar=False,
+                **fallback_kwargs,
             )
             render_finished_at = time.perf_counter()
         except Exception as fallback_error:

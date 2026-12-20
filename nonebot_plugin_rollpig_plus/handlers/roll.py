@@ -111,6 +111,7 @@ async def _(event: Event):
         resolution.pig,
         extra_text=resolution.growth_text,
         ex_level=resolution.ex_level or 0,
+        show_credits=True,
         after_send=(
             (lambda: deliver_newly_ready_reservations(str(event.self_id)))
             if resolution.was_auto_created
