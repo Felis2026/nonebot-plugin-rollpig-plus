@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import zipfile
 from collections import OrderedDict
@@ -26,6 +27,7 @@ RESOURCE_DIR = Path(__file__).parent / "resource"
 
 CANVAS_SIZE = (800, 800)
 CONTENT_WIDTH = 720
+ANALYSIS_CONTENT_WIDTH = 680
 CONTENT_SAFE_HEIGHT = 760
 AVATAR_SIZE = 240
 AVATAR_CACHE_MAXSIZE = 192
@@ -46,7 +48,7 @@ GIF_SOURCE_CACHE_MAX_BYTES = 24 * 1024 * 1024
 # 固定卡片只按磁盘总字节淘汰，不另设条目数上限。
 CARD_DISK_CACHE_MAX_BYTES = 64 * 1024 * 1024
 # 修改卡片布局或编码规则时必须递增；源图、文案、字体和 Emoji 已各自包含内容指纹。
-CARD_CACHE_VERSION = 5
+CARD_CACHE_VERSION = 6
 CARD_DISK_CACHE_MAGIC = b"ROLLPIG-CARD-CACHE-V1\n"
 CARD_DISK_CACHE_HEADER_MAX_BYTES = 4096
 CARD_CACHE_DIR = localstore.get_plugin_cache_dir() / "cards"
@@ -68,6 +70,16 @@ BACKGROUND_COLOR = (255, 255, 255, 255)
 NAME_COLOR = (32, 32, 32, 255)
 DESC_COLOR = (85, 85, 85, 255)
 ANALYSIS_COLOR = (51, 51, 51, 255)
+CREDIT_KICKER_FONT_SIZE = 15
+CREDIT_TEXT_FONT_SIZES = (17, 16, 15)
+CREDIT_KICKER_COLOR = (204, 126, 156, 255)
+CREDIT_TEXT_COLOR = (140, 140, 148, 255)
+CREDIT_KICKER_LINE_HEIGHT = 22
+CREDIT_TEXT_LINE_HEIGHT = 24
+CREDIT_SINGLE_SAFE_HEIGHT = 684
+CREDIT_SINGLE_USABLE_HEIGHT = 710
+CREDIT_DOUBLE_SAFE_HEIGHT = 662
+CREDIT_DOUBLE_USABLE_HEIGHT = 688
 PLACEHOLDER_BG = (255, 226, 239, 255)
 PLACEHOLDER_FG = (154, 92, 135, 255)
 EMOJI_SCALE_FACTOR = 1.08
@@ -96,6 +108,22 @@ class PigCardRenderResult:
 
 
 @dataclass(frozen=True)
+class PigCardCreditInfo:
+    """抽猪卡片底部署名落款信息。"""
+
+    kicker: str = ""
+    segments: tuple[str, ...] = ()
+
+    @property
+    def has_footer(self) -> bool:
+        return bool(self.kicker and self.segments)
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.has_footer
+
+
+@dataclass(frozen=True)
 class _TextLayout:
     name_line: str
     desc_line: str
@@ -104,6 +132,7 @@ class _TextLayout:
     analysis_font_size: int
     analysis_line_height: int
     total_height: int
+    analysis_paragraph_ends: tuple[bool, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -334,6 +363,22 @@ def _card_render_asset_signature() -> tuple[object, ...]:
     )
 
 
+@lru_cache(maxsize=8)
+def _read_font_bytes(font_path: str) -> bytes:
+    """仅供 Windows 非 ASCII 路径字体回退；同文件不同字号共享字节内容。"""
+
+    return Path(font_path).read_bytes()
+
+
+def load_truetype_font(font_path: Path | str, size: int) -> ImageFont.FreeTypeFont:
+    """加载 TrueType 或 OpenType 字体；Windows 非 ASCII 路径改走内存字节回退。"""
+
+    path_str = str(font_path)
+    if sys.platform == "win32" and not path_str.isascii():
+        return ImageFont.truetype(BytesIO(_read_font_bytes(path_str)), size=size)
+    return ImageFont.truetype(path_str, size=size)
+
+
 @lru_cache(maxsize=32)
 def _load_font(size: int, *, bold: bool = False) -> ImageFont.ImageFont:
     """加载指定字号字体；找不到中文字体时降级但不中断渲染。"""
@@ -342,7 +387,7 @@ def _load_font(size: int, *, bold: bool = False) -> ImageFont.ImageFont:
         if not font_path.exists():
             continue
         try:
-            return ImageFont.truetype(str(font_path), size=size)
+            return load_truetype_font(font_path, size=size)
         except Exception as error:
             logger.debug(f"RollPig Pillow 字体加载失败: path={font_path}, error={error}")
 
@@ -403,7 +448,14 @@ def _font_line_top(font: ImageFont.ImageFont, y: int, line_height: int) -> int:
     return int(y + max(0, line_height - font_height) / 2)
 
 
-_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:+#@%-]+|[^\S\n]+|\n|.", re.S)
+_TOKEN_RE = re.compile(r"——|……|[A-Za-z0-9_./:+#@%-]+|[^\S\n]+|\n|.", re.S)
+_JUSTIFY_CLUSTER_RE = re.compile(r"[A-Za-z0-9_./:+#@%-]+|[^\S\n]+|.", re.S)
+NO_LINE_START_CHARS = frozenset("，。、？！：；）】》”’」』…—,.!?;:)]}%‰℃")
+NO_LINE_END_CHARS = frozenset("（【《“‘「『([{￥$")
+JUSTIFY_MIN_WIDTH_RATIO = 0.70
+JUSTIFY_MAX_EXTRA_GAP_PX = 7.0
+ORPHAN_MIN_WIDTH_FACTOR = 4.5
+ORPHAN_MIN_PREV_WIDTH_RATIO = 0.72
 
 
 def _has_emoji_candidate(text: str) -> bool:
@@ -519,6 +571,225 @@ def _append_ellipsis_to_width(
     return f"{result}{ellipsis}" if result else ellipsis
 
 
+def _split_text_units(text: str) -> list[str]:
+    """将单个词拆成可安全断行的显示单元，保持 Emoji 簇完整。"""
+
+    if not text:
+        return []
+    spans = _emoji_spans(text)
+    if not spans:
+        return list(text)
+    units: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            units.extend(text[cursor:start])
+        units.append(text[start:end])
+        cursor = end
+    if cursor < len(text):
+        units.extend(text[cursor:])
+    return units
+
+
+def _split_oversized_token(
+    draw: ImageDraw.ImageDraw,
+    token: str,
+    font: ImageFont.ImageFont,
+    max_width: int,
+) -> list[str]:
+    """把超过单行宽度的连续词按显示单元切分，避免溢出画布。"""
+
+    pieces: list[str] = []
+    chunk = ""
+    for unit in _split_text_units(token):
+        candidate = f"{chunk}{unit}"
+        if chunk and _measure_text(draw, candidate, font) > max_width:
+            pieces.append(chunk)
+            chunk = unit
+        else:
+            chunk = candidate
+    if chunk:
+        pieces.append(chunk)
+    return pieces
+
+
+def _merge_kinsoku_tokens(tokens: list[str]) -> list[str]:
+    """合并中文避头尾粘连单元，避免行首出现句号逗号或行尾悬空左引号。"""
+
+    merged: list[str] = []
+    index = 0
+    total = len(tokens)
+    while index < total:
+        token = tokens[index]
+        if token == "\n":
+            merged.append(token)
+            index += 1
+            continue
+
+        # 收集行尾禁则开引号/左括号，与紧随其后的主体绑定成一个不可拆分单元。
+        cluster = ""
+        while (
+            index < total
+            and tokens[index] != "\n"
+            and len(tokens[index]) == 1
+            and tokens[index] in NO_LINE_END_CHARS
+        ):
+            cluster += tokens[index]
+            index += 1
+        if index < total and tokens[index] != "\n":
+            cluster += tokens[index]
+            index += 1
+
+        # 吸收紧随其后的行首禁则标点（如 」。或破折号 ——），防止标点孤立掉到下一行行首。
+        while index < total and tokens[index] != "\n":
+            nxt = tokens[index]
+            if (len(nxt) == 1 and nxt in NO_LINE_START_CHARS) or nxt in ("……", "——"):
+                cluster += nxt
+                index += 1
+            else:
+                break
+
+        if cluster:
+            merged.append(cluster)
+    return merged
+
+
+def _pull_orphan_last_line(
+    draw: ImageDraw.ImageDraw,
+    para_lines: list[list[str]],
+    font: ImageFont.ImageFont,
+    max_width: int,
+) -> None:
+    """末行过短（如仅剩孤句号或 1～3 字）时从上一行末尾顺移少量单元，避免头重脚轻。"""
+
+    if len(para_lines) < 2:
+        return
+    font_size = int(getattr(font, "size", ANALYSIS_FONT_MAX_SIZE) or ANALYSIS_FONT_MAX_SIZE)
+    min_last_width = int(font_size * ORPHAN_MIN_WIDTH_FACTOR)
+    min_prev_width = int(max_width * ORPHAN_MIN_PREV_WIDTH_RATIO)
+
+    while len(para_lines[-2]) > 2:
+        last_text = "".join(para_lines[-1]).strip()
+        if _measure_text(draw, last_text, font) >= min_last_width:
+            break
+        moved = para_lines[-2][-1]
+        new_prev = "".join(para_lines[-2][:-1]).rstrip()
+        new_last = f"{moved}{last_text}".lstrip()
+        if (
+            new_prev
+            and _measure_text(draw, new_last, font) <= max_width
+            and _measure_text(draw, new_prev, font) >= min_prev_width
+        ):
+            para_lines[-2].pop()
+            para_lines[-1].insert(0, moved.lstrip())
+        else:
+            break
+
+
+def _wrap_paragraphs_by_width(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.ImageFont,
+    max_width: int,
+    *,
+    max_lines: int | None = None,
+) -> tuple[list[str], tuple[bool, ...]]:
+    """按像素宽度分行，应用避头尾禁则与防末行孤字，并标记每行是否为段落末行。"""
+
+    if not text:
+        return [], ()
+
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = normalized.split("\n")
+    lines: list[str] = []
+    paragraph_ends: list[bool] = []
+    truncated = False
+
+    def has_remaining_paragraphs(start_para: int) -> bool:
+        return any(item.strip() for item in paragraphs[start_para:])
+
+    for para_index, paragraph in enumerate(paragraphs):
+        if max_lines is not None and len(lines) >= max_lines:
+            truncated = has_remaining_paragraphs(para_index)
+            break
+
+        if not paragraph:
+            lines.append("")
+            paragraph_ends.append(True)
+            continue
+
+        units = _merge_kinsoku_tokens(_tokenize_text(paragraph))
+        para_lines: list[list[str]] = []
+        current_units: list[str] = []
+        remaining_budget = None if max_lines is None else max_lines - len(lines)
+        para_truncated = False
+
+        def has_remaining_units(start_unit: int, leftover: str = "") -> bool:
+            if leftover.strip():
+                return True
+            if any(item.strip() for item in units[start_unit:]):
+                return True
+            return has_remaining_paragraphs(para_index + 1)
+
+        def push_para_line(line_units: list[str]) -> bool:
+            para_lines.append(line_units)
+            return remaining_budget is not None and len(para_lines) >= remaining_budget
+
+        for unit_index, unit in enumerate(units):
+            current_text = "".join(current_units)
+            candidate = f"{current_text}{unit}"
+            if current_units and _measure_text(draw, candidate.rstrip(), font) > max_width:
+                if push_para_line(current_units):
+                    para_truncated = has_remaining_units(unit_index)
+                    break
+                current_units = []
+                unit = unit.lstrip()
+                if not unit:
+                    continue
+
+            if not current_units and _measure_text(draw, unit.rstrip(), font) > max_width:
+                pieces = _split_oversized_token(draw, unit, font, max_width)
+                hit_limit = False
+                for piece_index, piece in enumerate(pieces[:-1]):
+                    if push_para_line([piece]):
+                        remaining_piece = "".join(pieces[piece_index + 1 :])
+                        para_truncated = has_remaining_units(unit_index + 1, remaining_piece)
+                        hit_limit = True
+                        break
+                if hit_limit:
+                    break
+                if pieces:
+                    current_units = [pieces[-1]]
+                continue
+
+            if not current_units:
+                trimmed = unit.lstrip()
+                if trimmed:
+                    current_units.append(trimmed)
+            else:
+                current_units.append(unit)
+        else:
+            if current_units or not para_lines:
+                push_para_line(current_units)
+
+        if not para_truncated:
+            _pull_orphan_last_line(draw, para_lines, font, max_width)
+
+        for idx, line_units in enumerate(para_lines):
+            lines.append("".join(line_units).rstrip())
+            paragraph_ends.append(idx == len(para_lines) - 1)
+
+        if para_truncated:
+            truncated = True
+            break
+
+    if truncated and lines:
+        lines[-1] = _append_ellipsis_to_width(draw, lines[-1].rstrip(), font, max_width)
+        paragraph_ends[-1] = True
+
+    return lines, tuple(paragraph_ends)
+
+
 def _wrap_text_by_width(
     draw: ImageDraw.ImageDraw,
     text: str,
@@ -529,40 +800,7 @@ def _wrap_text_by_width(
 ) -> list[str]:
     """按像素宽度换行；超过最大行数时在最后一行省略。"""
 
-    if not text:
-        return []
-
-    lines: list[str] = []
-    current = ""
-
-    def push_line(line: str) -> bool:
-        lines.append(line.rstrip())
-        return max_lines is not None and len(lines) >= max_lines
-
-    for token in _tokenize_text(text):
-        if token == "\n":
-            if push_line(current):
-                break
-            current = ""
-            continue
-
-        candidate = f"{current}{token}"
-        if current and _measure_text(draw, candidate.rstrip(), font) > max_width:
-            if push_line(current):
-                break
-            current = token.lstrip()
-            continue
-        current = candidate
-    else:
-        if current or not lines:
-            push_line(current)
-
-    if max_lines is not None and len(lines) >= max_lines:
-        consumed = "".join(lines)
-        source_compact = text.replace("\n", "")
-        if len(consumed) < len(source_compact):
-            lines[-1] = _append_ellipsis_to_width(draw, lines[-1].rstrip(), font, max_width)
-
+    lines, _ = _wrap_paragraphs_by_width(draw, text, font, max_width, max_lines=max_lines)
     return lines
 
 
@@ -686,13 +924,139 @@ def _gif_file_signature(image_file: Path | None) -> tuple[object, ...] | None:
     return _card_image_signature(image_file)
 
 
+# ================================ 社区创作者署名 ================================ #
+
+
+def _normalize_credit_authors(raw: Any) -> tuple[str, ...]:
+    """规整单个角色的作者列表，去掉多余空白和重复 @ 前缀并保持原始顺序。"""
+
+    if isinstance(raw, str):
+        candidates: list[Any] = [raw]
+    elif isinstance(raw, (list, tuple)):
+        candidates = list(raw)
+    else:
+        return ()
+
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in candidates:
+        if not isinstance(item, str):
+            continue
+        cleaned = item.strip().lstrip("@").strip()
+        if not cleaned or cleaned in seen:
+            continue
+        seen.add(cleaned)
+        result.append(cleaned)
+    return tuple(result)
+
+
+def _format_author_handles(names: tuple[str, ...]) -> str:
+    """把已规整的作者昵称渲染为带 @ 的署名串。"""
+
+    return " & ".join(f"@{name}" for name in names)
+
+
+def resolve_pig_card_credits(
+    pig_data: Mapping[str, Any],
+    *,
+    applied_ex_level: int = 0,
+    image_applied_level: int = 0,
+) -> PigCardCreditInfo:
+    """根据小猪元数据与当前生效 EX 等级解析底部署名落款。"""
+
+    raw_credits = pig_data.get("credits")
+    idea_authors: tuple[str, ...] = ()
+    art_authors: tuple[str, ...] = ()
+    ex_credit_level = 0
+    ex_art_authors: tuple[str, ...] = ()
+
+    if isinstance(raw_credits, Mapping):
+        idea_authors = _normalize_credit_authors(raw_credits.get("idea"))
+        art_authors = _normalize_credit_authors(raw_credits.get("art"))
+        raw_ex = raw_credits.get("ex")
+        if isinstance(raw_ex, Mapping):
+            # 优先匹配提供当前展示立绘的差分等级；高档仅替换文案时仍沿用立绘来源档位署名。
+            checked: set[int] = set()
+            for candidate_level in (int(image_applied_level or 0), int(applied_ex_level or 0)):
+                if candidate_level <= 0 or candidate_level in checked:
+                    continue
+                checked.add(candidate_level)
+                raw_level_authors = raw_ex.get(str(candidate_level))
+                if raw_level_authors is None:
+                    raw_level_authors = raw_ex.get(candidate_level)
+                normalized = _normalize_credit_authors(raw_level_authors)
+                if normalized:
+                    ex_credit_level = candidate_level
+                    ex_art_authors = normalized
+                    break
+
+    has_base_credit = bool(idea_authors or art_authors)
+    kicker = ""
+    segments: list[str] = []
+
+    if has_base_credit:
+        kicker = "社区投稿小猪"
+        if ex_art_authors:
+            if idea_authors and idea_authors == ex_art_authors:
+                segments.append(f"Idea & EX{ex_credit_level} Art by {_format_author_handles(idea_authors)}")
+            else:
+                if idea_authors:
+                    segments.append(f"Idea by {_format_author_handles(idea_authors)}")
+                segments.append(f"EX{ex_credit_level} Art by {_format_author_handles(ex_art_authors)}")
+        else:
+            if idea_authors and art_authors and idea_authors == art_authors:
+                segments.append(f"Idea & Art by {_format_author_handles(idea_authors)}")
+            else:
+                if idea_authors:
+                    segments.append(f"Idea by {_format_author_handles(idea_authors)}")
+                if art_authors:
+                    segments.append(f"Art by {_format_author_handles(art_authors)}")
+    elif ex_art_authors:
+        kicker = f"社区投稿 EX{ex_credit_level} 形态"
+        segments.append(f"Art by {_format_author_handles(ex_art_authors)}")
+
+    return PigCardCreditInfo(
+        kicker=kicker,
+        segments=tuple(segments),
+    )
+
+
+def _credit_cache_key_part(credit_info: PigCardCreditInfo | None) -> tuple[object, ...]:
+    """把底部署名编码成稳定缓存键片段；无署名时返回空元组。"""
+
+    if credit_info is None or credit_info.is_empty:
+        return ()
+    return (credit_info.kicker, credit_info.segments)
+
+
+def _layout_credit_lines(
+    draw: ImageDraw.ImageDraw,
+    segments: tuple[str, ...],
+) -> tuple[list[str], ImageFont.ImageFont]:
+    """优先单行微缩展示署名；超宽多作者署名按角色拆成两行，避免过早截断。"""
+
+    joined = ", ".join(segments)
+    for size in CREDIT_TEXT_FONT_SIZES:
+        font = _load_font(size)
+        if _measure_text(draw, joined, font) <= CONTENT_WIDTH:
+            return [joined], font
+
+    fallback_font = _load_font(CREDIT_TEXT_FONT_SIZES[-1])
+    if len(segments) >= 2:
+        line_one = _truncate_to_width(draw, segments[0], fallback_font, CONTENT_WIDTH)
+        line_two = _truncate_to_width(draw, ", ".join(segments[1:]), fallback_font, CONTENT_WIDTH)
+        return [line_one, line_two], fallback_font
+    return [_truncate_to_width(draw, joined, fallback_font, CONTENT_WIDTH)], fallback_font
+
+
 def _fixed_card_cache_key(
     pig_data: Mapping[str, Any],
     image_file: Path | None,
     *,
     require_avatar: bool = False,
+    credit_info: PigCardCreditInfo | None = None,
 ) -> tuple[object, ...] | None:
-    """生成固定卡片键；严格头像模式必须与可显示占位图的普通模式隔离。"""
+    """生成固定卡片键；严格头像模式与底部署名都纳入指纹。"""
 
     signature = _card_image_signature(image_file)
     if signature is None:
@@ -704,6 +1068,8 @@ def _fixed_card_cache_key(
         *_card_text_values(pig_data),
         "require-avatar",
         bool(require_avatar),
+        "credits",
+        _credit_cache_key_part(credit_info),
     )
 
 
@@ -1061,6 +1427,7 @@ def _build_text_layout(
     name: str,
     desc: str,
     analysis: str,
+    safe_height: int = CONTENT_SAFE_HEIGHT,
 ) -> _TextLayout:
     """计算普通卡片排版；分析正文优先缩字号，最后才省略。"""
 
@@ -1079,9 +1446,13 @@ def _build_text_layout(
     for analysis_font_size in range(ANALYSIS_FONT_MAX_SIZE, ANALYSIS_FONT_MIN_SIZE - 1, -1):
         analysis_font = _load_font(analysis_font_size)
         analysis_line_height = round(analysis_font_size * ANALYSIS_LINE_HEIGHT_FACTOR)
-        analysis_lines = _wrap_text_by_width(draw, analysis, analysis_font, CONTENT_WIDTH) if analysis else []
+        analysis_lines, analysis_paragraph_ends = (
+            _wrap_paragraphs_by_width(draw, analysis, analysis_font, ANALYSIS_CONTENT_WIDTH)
+            if analysis
+            else ([], ())
+        )
         total_height = static_height + len(analysis_lines) * analysis_line_height
-        if total_height <= CONTENT_SAFE_HEIGHT:
+        if total_height <= safe_height:
             return _TextLayout(
                 name_line=name_line,
                 desc_line=desc_line,
@@ -1090,19 +1461,24 @@ def _build_text_layout(
                 analysis_font_size=analysis_font_size,
                 analysis_line_height=analysis_line_height,
                 total_height=total_height,
+                analysis_paragraph_ends=analysis_paragraph_ends,
             )
 
     analysis_font = _load_font(ANALYSIS_FONT_MIN_SIZE)
     analysis_line_height = round(ANALYSIS_FONT_MIN_SIZE * ANALYSIS_LINE_HEIGHT_FACTOR)
-    available_height = max(analysis_line_height, CONTENT_SAFE_HEIGHT - static_height)
+    available_height = max(analysis_line_height, safe_height - static_height)
     max_lines = max(1, available_height // analysis_line_height)
-    analysis_lines = _wrap_text_by_width(
-        draw,
-        analysis,
-        analysis_font,
-        CONTENT_WIDTH,
-        max_lines=max_lines,
-    ) if analysis else []
+    analysis_lines, analysis_paragraph_ends = (
+        _wrap_paragraphs_by_width(
+            draw,
+            analysis,
+            analysis_font,
+            ANALYSIS_CONTENT_WIDTH,
+            max_lines=max_lines,
+        )
+        if analysis
+        else ([], ())
+    )
     total_height = static_height + len(analysis_lines) * analysis_line_height
     return _TextLayout(
         name_line=name_line,
@@ -1112,32 +1488,30 @@ def _build_text_layout(
         analysis_font_size=ANALYSIS_FONT_MIN_SIZE,
         analysis_line_height=analysis_line_height,
         total_height=total_height,
+        analysis_paragraph_ends=analysis_paragraph_ends,
     )
 
 
 # ================================ 绘制与对外入口 ================================ #
 
 
-def _draw_text_line(
+def _draw_text_at_x(
     canvas: Image.Image,
     text: str,
     font: ImageFont.ImageFont,
+    x: int,
     y: int,
     line_height: int,
     fill: tuple[int, int, int, int],
     *,
-    max_width: int,
     align_by_baseline: bool = False,
 ) -> None:
-    """水平居中绘制单行文本；正文可按统一基线绘制，避免混合字符导致行距视觉漂移。"""
+    """在指定横坐标绘制单行文本，透明支持 Noto Color Emoji。"""
 
     if not text:
         return
 
     draw = ImageDraw.Draw(canvas)
-    width = min(_measure_text(draw, text, font), max_width)
-    x = (CANVAS_SIZE[0] - width) // 2
-
     if _has_emoji_candidate(text):
         source = get_noto_emoji_source()
         if source is not None:
@@ -1178,16 +1552,185 @@ def _draw_text_line(
     draw.text((x, text_y), text, fill=fill, font=font)
 
 
-def _prepare_card_without_avatar(pig_data: Mapping[str, Any]) -> _PreparedCard:
+def _draw_text_line(
+    canvas: Image.Image,
+    text: str,
+    font: ImageFont.ImageFont,
+    y: int,
+    line_height: int,
+    fill: tuple[int, int, int, int],
+    *,
+    max_width: int,
+    align_by_baseline: bool = False,
+) -> None:
+    """水平居中绘制单行文本；正文可按统一基线绘制，避免混合字符导致行距视觉漂移。"""
+
+    if not text:
+        return
+
+    draw = ImageDraw.Draw(canvas)
+    width = min(_measure_text(draw, text, font), max_width)
+    x = (CANVAS_SIZE[0] - width) // 2
+    _draw_text_at_x(canvas, text, font, x, y, line_height, fill, align_by_baseline=align_by_baseline)
+
+
+def _split_justify_clusters(line: str) -> list[str]:
+    """将单行拆分为两端对齐扩展单元；英文数字成词、Emoji 保持整簇，不拉裂单词内部。"""
+
+    spans = _emoji_spans(line)
+    if not spans:
+        return _JUSTIFY_CLUSTER_RE.findall(line)
+
+    clusters: list[str] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            clusters.extend(_JUSTIFY_CLUSTER_RE.findall(line[cursor:start]))
+        clusters.append(line[start:end])
+        cursor = end
+    if cursor < len(line):
+        clusters.extend(_JUSTIFY_CLUSTER_RE.findall(line[cursor:]))
+    return clusters
+
+
+def _measure_cluster_width(
+    draw: ImageDraw.ImageDraw,
+    cluster: str,
+    font: ImageFont.ImageFont,
+    *,
+    has_emoji_source: bool,
+) -> float:
+    """测量单个两端对齐单元的浮点宽度，供累积排版精确贴齐右边界。"""
+
+    if has_emoji_source and _has_emoji_candidate(cluster):
+        return float(_measure_text(draw, cluster, font))
+    try:
+        return float(draw.textlength(cluster, font=font))
+    except Exception:
+        return float(_measure_text(draw, cluster, font))
+
+
+def _draw_justified_text_line(
+    canvas: Image.Image,
+    text: str,
+    font: ImageFont.ImageFont,
+    x_left: int,
+    y: int,
+    line_height: int,
+    target_width: int,
+    fill: tuple[int, int, int, int],
+) -> None:
+    """在指定宽度内绘制两端对齐文本；过短行或极端拉伸场景自动回退左对齐。"""
+
+    if not text:
+        return
+
+    draw = ImageDraw.Draw(canvas)
+    natural_width = _measure_text(draw, text, font)
+    clusters = _split_justify_clusters(text)
+    if (
+        len(clusters) <= 1
+        or natural_width >= target_width
+        or natural_width < target_width * JUSTIFY_MIN_WIDTH_RATIO
+    ):
+        _draw_text_at_x(canvas, text, font, x_left, y, line_height, fill, align_by_baseline=True)
+        return
+
+    # 优先在避开开引号后与闭标点前的间隙分配余量，保持中文标点贴合感。
+    expandable = [
+        idx
+        for idx in range(len(clusters) - 1)
+        if not (len(clusters[idx]) == 1 and clusters[idx] in NO_LINE_END_CHARS)
+        and not (len(clusters[idx + 1]) == 1 and clusters[idx + 1] in NO_LINE_START_CHARS)
+    ]
+    if not expandable:
+        expandable = list(range(len(clusters) - 1))
+
+    emoji_source = get_noto_emoji_source() if _has_emoji_candidate(text) else None
+    widths = [
+        _measure_cluster_width(draw, cluster, font, has_emoji_source=emoji_source is not None)
+        for cluster in clusters
+    ]
+    per_gap = (target_width - sum(widths)) / len(expandable)
+    if per_gap < -1.0 or per_gap > JUSTIFY_MAX_EXTRA_GAP_PX:
+        _draw_text_at_x(canvas, text, font, x_left, y, line_height, fill, align_by_baseline=True)
+        return
+
+    expand_set = set(expandable)
+    text_y = _font_line_top(font, y, line_height)
+    cursor_x = float(x_left)
+
+    if emoji_source is not None:
+        try:
+            with Pilmoji(
+                canvas,
+                source=emoji_source,
+                render_discord_emoji=False,
+                emoji_scale_factor=EMOJI_SCALE_FACTOR,
+                emoji_position_offset=EMOJI_POSITION_OFFSET,
+            ) as pilmoji:
+                for idx, cluster in enumerate(clusters):
+                    if _has_emoji_candidate(cluster):
+                        pilmoji.text(
+                            (round(cursor_x), text_y),
+                            _normalize_extra_emoji_symbols(cluster),
+                            fill=fill,
+                            font=font,
+                            emoji_scale_factor=EMOJI_SCALE_FACTOR,
+                            emoji_position_offset=EMOJI_POSITION_OFFSET,
+                        )
+                    else:
+                        draw.text((round(cursor_x), text_y), cluster, fill=fill, font=font)
+                    cursor_x += widths[idx]
+                    if idx in expand_set:
+                        cursor_x += per_gap
+            return
+        except Exception as error:
+            logger.debug(f"RollPig 两端对齐 pilmoji 绘制失败，回退普通左对齐: text={text!r}, error={error}")
+            _draw_text_at_x(canvas, text, font, x_left, y, line_height, fill, align_by_baseline=True)
+            return
+
+    for idx, cluster in enumerate(clusters):
+        draw.text((round(cursor_x), text_y), cluster, fill=fill, font=font)
+        cursor_x += widths[idx]
+        if idx in expand_set:
+            cursor_x += per_gap
+
+
+def _prepare_card_without_avatar(
+    pig_data: Mapping[str, Any],
+    *,
+    credit_info: PigCardCreditInfo | None = None,
+) -> _PreparedCard:
     """生成不含头像的静态卡片层；动态头像逐帧贴在同一位置。"""
 
     name, desc, analysis = _card_text_values(pig_data)
 
     canvas = _make_canvas()
     draw = ImageDraw.Draw(canvas)
-    layout = _build_text_layout(draw, name=name, desc=desc, analysis=analysis)
+    has_footer = credit_info is not None and credit_info.has_footer
+    credit_lines: list[str] = []
+    credit_font: ImageFont.ImageFont | None = None
+    safe_height = CONTENT_SAFE_HEIGHT
+    usable_height = CANVAS_SIZE[1]
+    if has_footer and credit_info is not None:
+        credit_lines, credit_font = _layout_credit_lines(draw, credit_info.segments)
+        if len(credit_lines) >= 2:
+            safe_height = CREDIT_DOUBLE_SAFE_HEIGHT
+            usable_height = CREDIT_DOUBLE_USABLE_HEIGHT
+        else:
+            safe_height = CREDIT_SINGLE_SAFE_HEIGHT
+            usable_height = CREDIT_SINGLE_USABLE_HEIGHT
 
-    start_y = max(20, (CANVAS_SIZE[1] - layout.total_height) // 2)
+    layout = _build_text_layout(
+        draw,
+        name=name,
+        desc=desc,
+        analysis=analysis,
+        safe_height=safe_height,
+    )
+
+    start_y = max(20, (usable_height - layout.total_height) // 2)
     y = start_y + AVATAR_SIZE + NAME_MARGIN_TOP
 
     name_font = _load_font(NAME_FONT_SIZE, bold=True)
@@ -1202,22 +1745,84 @@ def _prepare_card_without_avatar(pig_data: Mapping[str, Any]) -> _PreparedCard:
 
     if layout.analysis_lines:
         y += ANALYSIS_MARGIN_TOP
-        for line in layout.analysis_lines:
+        if len(layout.analysis_lines) == 1:
             _draw_text_line(
                 canvas,
-                line,
+                layout.analysis_lines[0],
                 layout.analysis_font,
                 y,
                 layout.analysis_line_height,
                 ANALYSIS_COLOR,
-                max_width=CONTENT_WIDTH,
+                max_width=ANALYSIS_CONTENT_WIDTH,
                 align_by_baseline=True,
             )
             y += layout.analysis_line_height
+        else:
+            x_left = (CANVAS_SIZE[0] - ANALYSIS_CONTENT_WIDTH) // 2
+            paragraph_ends = layout.analysis_paragraph_ends
+            for idx, line in enumerate(layout.analysis_lines):
+                is_para_end = (
+                    paragraph_ends[idx]
+                    if idx < len(paragraph_ends)
+                    else idx == len(layout.analysis_lines) - 1
+                )
+                if is_para_end:
+                    _draw_text_at_x(
+                        canvas,
+                        line,
+                        layout.analysis_font,
+                        x_left,
+                        y,
+                        layout.analysis_line_height,
+                        ANALYSIS_COLOR,
+                        align_by_baseline=True,
+                    )
+                else:
+                    _draw_justified_text_line(
+                        canvas,
+                        line,
+                        layout.analysis_font,
+                        x_left,
+                        y,
+                        layout.analysis_line_height,
+                        ANALYSIS_CONTENT_WIDTH,
+                        ANALYSIS_COLOR,
+                    )
+                y += layout.analysis_line_height
 
+    if has_footer and credit_info is not None and credit_font is not None:
+        kicker_font = _load_font(CREDIT_KICKER_FONT_SIZE)
+        if len(credit_lines) >= 2:
+            kicker_y = 708
+            credit_start_y = 732
+        else:
+            kicker_y = 728
+            credit_start_y = 752
+        _draw_text_line(
+            canvas,
+            credit_info.kicker,
+            kicker_font,
+            kicker_y,
+            CREDIT_KICKER_LINE_HEIGHT,
+            CREDIT_KICKER_COLOR,
+            max_width=CONTENT_WIDTH,
+        )
+        for index, line in enumerate(credit_lines[:2]):
+            _draw_text_line(
+                canvas,
+                line,
+                credit_font,
+                credit_start_y + index * CREDIT_TEXT_LINE_HEIGHT,
+                CREDIT_TEXT_LINE_HEIGHT,
+                CREDIT_TEXT_COLOR,
+                max_width=CONTENT_WIDTH,
+                align_by_baseline=True,
+            )
+
+    extra_texts = [credit_info.kicker, *credit_lines] if has_footer and credit_info is not None else []
     contains_emoji = any(
         _has_emoji_candidate(text)
-        for text in (layout.name_line, layout.desc_line, *layout.analysis_lines)
+        for text in (layout.name_line, layout.desc_line, *layout.analysis_lines, *extra_texts)
     )
     return _PreparedCard(
         canvas=canvas,
@@ -1368,6 +1973,7 @@ def _render_pig_card_image_sync(
     *,
     cache_final_card: bool = True,
     require_avatar: bool = False,
+    credit_info: PigCardCreditInfo | None = None,
     _final_cache_key: tuple[object, ...] | None = None,
 ) -> PigCardRenderResult:
     """同步生成卡片；固定文案缓存最终成品，动态文案 GIF 仅缓存受限源帧。"""
@@ -1378,13 +1984,14 @@ def _render_pig_card_image_sync(
             pig_data,
             image_file,
             require_avatar=require_avatar,
+            credit_info=credit_info,
         )
     if final_cache_key is not None:
         cached = _get_fixed_card(final_cache_key)
         if cached is not None:
             return cached
 
-    prepared = _prepare_card_without_avatar(pig_data)
+    prepared = _prepare_card_without_avatar(pig_data, credit_info=credit_info)
     avatar_frames: tuple[tuple[Image.Image, int], ...] = ()
     frames_retained = False
     try:
@@ -1415,6 +2022,7 @@ def _render_pig_card_image_sync(
             pig_data,
             image_file,
             require_avatar=require_avatar,
+            credit_info=credit_info,
         )
         if current_cache_key == final_cache_key:
             _store_fixed_card(final_cache_key, result)
@@ -1426,6 +2034,7 @@ def _read_fixed_card_cache(
     image_file: Path | None,
     *,
     require_avatar: bool = False,
+    credit_info: PigCardCreditInfo | None = None,
 ) -> tuple[tuple[object, ...] | None, PigCardRenderResult | None]:
     """在线程中计算源图摘要并查磁盘，避免文件 I/O 阻塞 NoneBot 事件循环。"""
 
@@ -1433,6 +2042,7 @@ def _read_fixed_card_cache(
         pig_data,
         image_file,
         require_avatar=require_avatar,
+        credit_info=credit_info,
     )
     cached = _get_fixed_card(cache_key) if cache_key is not None else None
     return cache_key, cached
@@ -1445,6 +2055,7 @@ async def render_pig_card_image(
     cache_final_card: bool = True,
     cache_final_gif: bool | None = None,
     require_avatar: bool = False,
+    credit_info: PigCardCreditInfo | None = None,
 ) -> PigCardRenderResult:
     """异步入口：固定卡片查磁盘；首次 GIF 双并发，同一成品只生成一次。"""
 
@@ -1459,6 +2070,7 @@ async def render_pig_card_image(
             pig_data,
             image_file,
             require_avatar=require_avatar,
+            credit_info=credit_info,
         )
         if cached is not None:
             return cached
@@ -1476,6 +2088,8 @@ async def render_pig_card_image(
                 *_card_text_values(pig_data),
                 "require-avatar",
                 bool(require_avatar),
+                "credits",
+                _credit_cache_key_part(credit_info),
             )
 
         async with _card_render_tasks_lock:
@@ -1488,6 +2102,7 @@ async def render_pig_card_image(
                         image_file,
                         cache_final_card=cache_final_card,
                         require_avatar=require_avatar,
+                        credit_info=credit_info,
                         final_cache_key=final_cache_key,
                         limit_gif=is_gif,
                     )
@@ -1502,6 +2117,7 @@ async def render_pig_card_image(
         image_file,
         cache_final_card=cache_final_card,
         require_avatar=require_avatar,
+        credit_info=credit_info,
     )
 
 
@@ -1512,6 +2128,7 @@ async def _render_card_once(
     *,
     cache_final_card: bool,
     require_avatar: bool,
+    credit_info: PigCardCreditInfo | None,
     final_cache_key: tuple[object, ...] | None,
     limit_gif: bool,
 ) -> PigCardRenderResult:
@@ -1526,6 +2143,7 @@ async def _render_card_once(
                     image_file,
                     cache_final_card=cache_final_card,
                     require_avatar=require_avatar,
+                    credit_info=credit_info,
                     _final_cache_key=final_cache_key,
                 )
         return await asyncio.to_thread(
@@ -1534,6 +2152,7 @@ async def _render_card_once(
             image_file,
             cache_final_card=cache_final_card,
             require_avatar=require_avatar,
+            credit_info=credit_info,
             _final_cache_key=final_cache_key,
         )
     finally:

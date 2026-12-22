@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 from nonebot.log import logger
@@ -85,7 +85,6 @@ class CloudStore(RollpigStore):
         self.strict_mode = bool(plugin_config.rollpig_cloud_strict_mode)
         self.headers = {
             "Authorization": f"Bearer {plugin_config.rollpig_cloud_token}",
-            "Content-Type": "application/json",
         }
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
@@ -112,13 +111,14 @@ class CloudStore(RollpigStore):
     ):
         url = f"{self.base_url}{path}"
         normalized_params = {key: value for key, value in (params or {}).items() if value is not None}
-        normalized_json = {key: value for key, value in (json_body or {}).items() if value is not None}
+        request_kwargs: dict[str, Any] = {"params": normalized_params}
+        if json_body is not None:
+            request_kwargs["json"] = {key: value for key, value in json_body.items() if value is not None}
         try:
             response = await self._client.request(
                 method,
                 path,
-                params=normalized_params,
-                json=normalized_json,
+                **request_kwargs,
             )
             response.raise_for_status()
             if response.content:
@@ -391,6 +391,20 @@ class CloudStore(RollpigStore):
         except CloudStoreError as error:
             cause = error.__cause__
             if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code in {404, 405}:
+                if cause.response.status_code == 404:
+                    detail = None
+                    try:
+                        body = cause.response.json()
+                        if isinstance(body, dict) and isinstance(body.get("detail"), str):
+                            detail = body["detail"].strip()
+                    except Exception:
+                        detail = None
+                    if detail and detail.lower() != "not found":
+                        logger.warning(
+                            f"rollpig cloud 每日抽取快照补全返回业务 404，保留接口可用状态: "
+                            f"user={user_id} date={snapshot.date_str} detail={detail}"
+                        )
+                        return False
                 self._daily_roll_snapshot_supported = False
                 logger.info("当前 rollpig cloud 不支持每日抽取快照补全，已按旧版兼容模式运行。")
                 return False

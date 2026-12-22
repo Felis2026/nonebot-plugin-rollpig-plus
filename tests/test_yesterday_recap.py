@@ -681,7 +681,7 @@ class YesterdayRecapBusinessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recap.experiences, ())
         self.assertEqual(recap.aftereffect_text, "")
         recap_store.query_daily_events.assert_not_awaited()
-        recap_store.is_protected.assert_not_awaited()
+        recap_store.get_protection_base_level.assert_not_awaited()
 
     async def asyncSetUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
@@ -721,11 +721,21 @@ class YesterdayRecapBusinessTests(unittest.IsolatedAsyncioTestCase):
         payload.update(overrides)
         return payload
 
-    def _store(self, events: list[dict], *, available: bool = True, protected: bool = False):
+    def _store(
+        self,
+        events: list[dict],
+        *,
+        available: bool = True,
+        protected: bool = False,
+        daily_level: int | None = None,
+    ):
+        """protected 表示持有日报保护；daily_level 可单独模拟其他来源的保护。"""
         return SimpleNamespace(
             get_daily_roll_snapshot=AsyncMock(return_value=self.snapshot),
             query_daily_events=AsyncMock(return_value=DailyEventQueryResult(tuple(events), available)),
-            is_protected=AsyncMock(return_value=protected),
+            get_protection_base_level=AsyncMock(
+                return_value=daily_level if daily_level is not None else (3 if protected else 0)
+            ),
         )
 
     def test_outcome_uses_one_combined_slot(self):
@@ -1144,7 +1154,22 @@ class YesterdayRecapBusinessTests(unittest.IsolatedAsyncioTestCase):
             "昨天挨的烤没白挨：今天你在本群获得了一层保护，普通烤猪会被拦下。",
         )
         self.assertEqual(private_recap.aftereffect_text, "")
-        private_store.is_protected.assert_not_awaited()
+        private_store.get_protection_base_level.assert_not_awaited()
+
+    async def test_non_daily_protection_is_not_yesterday_aftereffect(self):
+        # 手动发放或小猪自带的保护没有日报来源等级，不能说成昨天挨烤换来的。
+        recap_store = self._store([], daily_level=0)
+        recap = await build_yesterday_recap(
+            "user",
+            group_id="100",
+            date_str=DATE,
+            recap_store=recap_store,
+            resources=self.resources,
+        )
+
+        self.assertEqual(recap.aftereffect_text, "")
+        recap_store.get_protection_base_level.assert_awaited_once()
+        self.assertTrue(recap_store.get_protection_base_level.await_args.kwargs["daily_only"])
 
 
 class YesterdayTextPoolTests(unittest.TestCase):

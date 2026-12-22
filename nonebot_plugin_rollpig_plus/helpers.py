@@ -13,7 +13,7 @@ from nonebot.log import logger
 from nonebot.log import logger as nonebot_logger
 from nonebot.params import CommandArg, CommandWhitespace
 
-from .card_renderer import render_pig_card_image
+from .card_renderer import render_pig_card_image, resolve_pig_card_credits
 from .data_manager import LocalStoreUnavailableError
 from .resource_manager import pig_resource_manager
 from .runtime import is_group_rollpig_enabled, rollpig_date_str
@@ -336,7 +336,9 @@ async def send_rendered_pig(
     *,
     cache_final_card: bool = True,
     ex_level: int = 0,
+    show_credits: bool = False,
     after_send: Callable[[], Awaitable[None]] | None = None,
+    failure_fallback_text: str = "",
 ) -> None:
     """渲染并发送卡片；固定卡缓存成品，烤猪动态文案只复用 GIF 源帧。"""
 
@@ -351,21 +353,38 @@ async def send_rendered_pig(
     )
     name = render_data.get("name", "未知小猪")
     variant_fallback = False
+    credit_info = (
+        resolve_pig_card_credits(
+            render_data,
+            applied_ex_level=appearance.applied_level,
+            image_applied_level=appearance.image_applied_level,
+        )
+        if show_credits
+        else None
+    )
     payload_ready_at = time.perf_counter()
 
     try:
         render_started_at = time.perf_counter()
+        render_kwargs: dict[str, Any] = {
+            "cache_final_card": cache_final_card,
+            "require_avatar": uses_variant_image,
+        }
+        if credit_info is not None and not credit_info.is_empty:
+            render_kwargs["credit_info"] = credit_info
         render_result = await render_pig_card_image(
             render_data,
             avatar_file,
-            cache_final_card=cache_final_card,
-            require_avatar=uses_variant_image,
+            **render_kwargs,
         )
         render_finished_at = time.perf_counter()
     except Exception as error:
         if appearance.applied_level <= 0:
             logger.error(f"图片渲染失败: pig_id={pig_id}, renderer=pillow, error={error}")
-            await matcher.finish("图片生成失败。")
+            if failure_fallback_text:
+                await matcher.finish(MessageSegment.reply(event.message_id) + failure_fallback_text)
+            else:
+                await matcher.finish("图片生成失败。")
             return
 
         # 差分是可选增强。文件在激活后损坏或被手动删除时，必须重试基础资源，
@@ -377,11 +396,22 @@ async def send_rendered_pig(
             f"applied={appearance.applied_level} error={error}"
         )
         try:
+            fallback_kwargs: dict[str, Any] = {
+                "cache_final_card": cache_final_card,
+                "require_avatar": False,
+            }
+            if show_credits:
+                fallback_credit_info = resolve_pig_card_credits(
+                    pig_data,
+                    applied_ex_level=0,
+                    image_applied_level=0,
+                )
+                if not fallback_credit_info.is_empty:
+                    fallback_kwargs["credit_info"] = fallback_credit_info
             render_result = await render_pig_card_image(
                 dict(pig_data),
                 appearance.base_image_path,
-                cache_final_card=cache_final_card,
-                require_avatar=False,
+                **fallback_kwargs,
             )
             render_finished_at = time.perf_counter()
         except Exception as fallback_error:
@@ -390,7 +420,10 @@ async def send_rendered_pig(
                 f"pig_id={pig_id}, renderer=pillow, variant_error={error}, "
                 f"fallback_error={fallback_error}"
             )
-            await matcher.finish("图片生成失败。")
+            if failure_fallback_text:
+                await matcher.finish(MessageSegment.reply(event.message_id) + failure_fallback_text)
+            else:
+                await matcher.finish("图片生成失败。")
             return
 
     # 差分图片存在但无法解码时，卡片已经回退到基础图片和基础文案；继续发送
@@ -472,6 +505,16 @@ async def finish_roast_outcome(
     )
     feed_text = build_daily_feed_roast_text(feed_result)
     if outcome.render_data:
+        fallback_parts = [
+            part.strip()
+            for part in (
+                outcome.extra_text,
+                str(outcome.render_data.get("description") or ""),
+                str(outcome.render_data.get("analysis") or ""),
+                feed_text,
+            )
+            if part and str(part).strip()
+        ]
         # 烤猪分析文案会随对象和结果变化；缓存最终成品会迅速挤满，故只复用 GIF 源帧。
         await send_rendered_pig(
             matcher,
@@ -480,6 +523,7 @@ async def finish_roast_outcome(
             extra_text=outcome.extra_text,
             trailing_text=feed_text,
             cache_final_card=False,
+            failure_fallback_text="\n".join(fallback_parts),
         )
         return
     text = outcome.plain_text

@@ -5,6 +5,7 @@ import datetime as dt
 import hashlib
 import math
 import re
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field
 from io import BytesIO
 from pathlib import Path
@@ -21,6 +22,7 @@ from .card_renderer import (
     _normalize_extra_emoji_symbols,
     _tokenize_text,
     get_noto_emoji_source,
+    load_truetype_font,
 )
 from .config import plugin_config
 from .roast_statistics import count_roasted_users
@@ -282,7 +284,7 @@ class _FontBook:
             }[role]
             if not path.is_file():
                 raise FileNotFoundError(f"找不到字体文件: {path}")
-            self._cache[key] = ImageFont.truetype(str(path), pixel_size)
+            self._cache[key] = load_truetype_font(path, pixel_size)
         return self._cache[key]
 
     def text_role(self, text: str) -> FontRole:
@@ -321,12 +323,16 @@ class _RichLine:
 class DailyReportCardRenderer:
     """以 Figma 逻辑尺寸测量并绘制无分页、动态高度的日报。"""
 
+    MAX_TEXTURE_CACHE_ENTRIES = 24
+    MAX_TEXTURE_CACHE_BYTES = 64 * 1024 * 1024
+
     def __init__(self, root: Path | str | None = None, body_font: Path | str | None = None) -> None:
         self.root = Path(root or Path(__file__).resolve().parent)
         self.image_dir = self.root
         self.fonts = _FontBook(self.root, body_font)
         self._image_cache: dict[str, Image.Image] = {}
-        self._texture_cache: dict[tuple[str, int, int], Image.Image] = {}
+        self._texture_cache: OrderedDict[tuple[str, int, int], Image.Image] = OrderedDict()
+        self._texture_cache_bytes = 0
 
     @staticmethod
     def _display_units(text: str) -> list[str]:
@@ -444,6 +450,7 @@ class DailyReportCardRenderer:
             image.close()
         self._image_cache.clear()
         self._texture_cache.clear()
+        self._texture_cache_bytes = 0
 
     def _tokens(self, spans: Sequence[RichSpan]) -> list[_StyledToken]:
         result: list[_StyledToken] = []
@@ -1282,17 +1289,28 @@ class DailyReportCardRenderer:
         canvas.alpha_composite(tile, (bbox[0], bbox[1]))
 
     def _distress_alpha(self, texture_asset: str, size: tuple[int, int], strength: float = 1.0) -> Image.Image:
-        """生成确定性的掉墨 Alpha；相同尺寸每次渲染都得到同一磨损位置。"""
+        """生成确定性的掉墨 Alpha；按条数与内存上限做 LRU 淘汰，防止长期运行内存持续增长。"""
 
         cache_key = (texture_asset, size[0], size[1])
-        if cache_key not in self._texture_cache:
+        alpha = self._texture_cache.get(cache_key)
+        if alpha is not None:
+            self._texture_cache.move_to_end(cache_key)
+        else:
             alpha = ImageOps.fit(
                 self._asset(texture_asset).getchannel("A"),
                 size,
                 method=Image.Resampling.LANCZOS,
             )
+            alpha_bytes = alpha.width * alpha.height
+            while self._texture_cache and (
+                len(self._texture_cache) >= self.MAX_TEXTURE_CACHE_ENTRIES
+                or self._texture_cache_bytes + alpha_bytes > self.MAX_TEXTURE_CACHE_BYTES
+            ):
+                _, evicted = self._texture_cache.popitem(last=False)
+                self._texture_cache_bytes = max(0, self._texture_cache_bytes - evicted.width * evicted.height)
+                evicted.close()
             self._texture_cache[cache_key] = alpha
-        alpha = self._texture_cache[cache_key]
+            self._texture_cache_bytes += alpha_bytes
         if strength == 1:
             return alpha
         return alpha.point(lambda value: max(0, min(255, round(255 - (255 - value) * strength))))

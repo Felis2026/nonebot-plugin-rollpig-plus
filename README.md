@@ -9,7 +9,7 @@
   <p>
     <img src="https://img.shields.io/badge/Python-3.10%2B-blue" alt="Python >= 3.10">
     <img src="https://img.shields.io/badge/NoneBot-2.4%2B-black" alt="NoneBot >= 2.4">
-    <img src="https://img.shields.io/badge/Version-0.15.2-ff69b4" alt="Version 0.15.2">
+    <img src="https://img.shields.io/badge/Version-0.16.0-ff69b4" alt="Version 0.16.0">
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green" alt="MIT License"></a>
   </p>
 
@@ -159,6 +159,7 @@ nonebot.load_plugin("nonebot_plugin_rollpig_plus")
 
 | 指令 | 说明 |
 | --- | --- |
+| `小猪帮助` / `猪圈手册` | 生成一图流猪圈手册（别名 `猪圈帮助`、`小猪指南`、`今日小猪帮助`），群主、管理员与超管触发时自动附带对应管理区块。 |
 | `今日小猪` / `今天是什么小猪` | 抽取或查看今天的小猪。 |
 | `昨日小猪` | 查看昨日回顾；昨天未抽猪时自动免费补签，卡片标记“补签”。 |
 | `明日小猪` | 查看明日预测。 |

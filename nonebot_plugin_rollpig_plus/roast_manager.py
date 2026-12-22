@@ -195,6 +195,25 @@ def _validate_shared_library(data: Any) -> tuple[dict[str, dict[str, list[str]]]
     }
 
 
+def _validate_roast_text_template(text: str, *, is_pvp: bool) -> str:
+    """校验单条烤猪文案模板的字符与占位符完整性，阻止残缺文案进入本地或共享库。"""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("烤猪文案必须是非空字符串")
+    if "\ufffd" in text or ROAST_CONTROL_PATTERN.search(text):
+        raise ValueError("烤猪文案包含乱码或控制字符")
+    stripped_placeholders = re.sub(ROAST_PLACEHOLDER_PATTERN, "", text)
+    if text.count("{") != text.count("}") or "{" in stripped_placeholders or "}" in stripped_placeholders:
+        raise ValueError("烤猪文案包含损坏占位符")
+    placeholders = {match.group(1) for match in ROAST_PLACEHOLDER_PATTERN.finditer(text)}
+    if placeholders - {"k", "v", "origin", "food"}:
+        raise ValueError("烤猪文案包含未知占位符")
+    if is_pvp and not {"k", "v"}.issubset(placeholders):
+        raise ValueError("PvP 烤猪文案缺少 {k} 或 {v}")
+    if not is_pvp and ({"k", "v"} & placeholders):
+        raise ValueError("普通烤猪文案包含 PvP 占位符")
+    return text
+
+
 def _clamp_number(value: object, default: float, minimum: float, maximum: float) -> float:
     """把外部配置收敛到安全区间，避免极端值拖垮事件循环或 API 账单。"""
     try:
@@ -1122,11 +1141,17 @@ class RoastManager:
             return None
 
     def _format_text(self, text: str, origin: str, food: str, killer: str = None, victim: str = None) -> str:
-        res = text.replace("{origin}", origin).replace("{food}", food)
-        k_name = killer if killer else "神秘人"
-        v_name = victim if victim else "倒霉蛋"
-        res = res.replace("{k}", k_name).replace("{v}", v_name)
-        return res
+        values = {
+            "origin": origin,
+            "food": food,
+            "k": killer if killer else "神秘人",
+            "v": victim if victim else "倒霉蛋",
+        }
+        return re.sub(
+            r"\{(origin|food|k|v)\}",
+            lambda match: values[match.group(1)],
+            text,
+        )
 
     async def get_roast_text(self, origin_pig: dict, target_food: dict, 
                              operator_name: str = None, target_name: str = None) -> str:
@@ -1141,6 +1166,7 @@ class RoastManager:
             if self.ai_ready and self.client:
                 try:
                     text = await self._call_ai(origin_pig, target_food, is_burnt=True)
+                    text = _validate_roast_text_template(text, is_pvp=False)
                     return self._format_text(text, o_name, t_name)
                 except Exception as e:
                     logger.warning(f"焦炭文案 AI 生成失败，回落本地模板: {e}")
@@ -1160,10 +1186,12 @@ class RoastManager:
         template_text = None
         if should_generate:
             try:
-                template_text = await self._call_ai(origin_pig, target_food, is_pvp=bool(operator_name))
-                if template_text:
+                generated = await self._call_ai(origin_pig, target_food, is_pvp=bool(operator_name))
+                if generated:
+                    template_text = _validate_roast_text_template(generated, is_pvp=bool(operator_name))
                     await self._save_new_text(o_id, lookup_t_id, template_text)
             except Exception as e:
+                template_text = None
                 logger.error(f"AI 生成失败: {e}")
 
         if not template_text:

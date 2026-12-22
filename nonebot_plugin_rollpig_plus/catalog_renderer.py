@@ -503,6 +503,15 @@ async def render_catalog_image(
                 )
             )
             _catalog_render_tasks[cache_key] = render_task
+
+            def _cleanup_render_task(finished: asyncio.Task[bytes], key=cache_key) -> None:
+                if _catalog_render_tasks.get(key) is finished:
+                    _catalog_render_tasks.pop(key, None)
+                if not finished.cancelled():
+                    # 显式读取共享任务异常，避免所有等待者提前取消后出现未回收异常告警。
+                    finished.exception()
+
+            render_task.add_done_callback(_cleanup_render_task)
             render_owner = True
 
     if not render_owner:
@@ -511,10 +520,4 @@ async def render_catalog_image(
             f"data={data_ready_at - started_at:.2f}s"
         )
 
-    try:
-        return await render_task
-    finally:
-        if render_owner:
-            async with _catalog_cache_lock:
-                if _catalog_render_tasks.get(cache_key) is render_task:
-                    _catalog_render_tasks.pop(cache_key, None)
+    return await asyncio.shield(render_task)

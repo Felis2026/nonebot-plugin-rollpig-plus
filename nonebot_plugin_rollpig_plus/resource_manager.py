@@ -166,6 +166,7 @@ class ResolvedPigAppearance:
     requested_level: int
     applied_level: int
     resource_version: str
+    image_applied_level: int = 0
 
 
 class RollPigResourceManager:
@@ -376,6 +377,7 @@ class RollPigResourceManager:
 
         image_path = base_image_path
         applied_level = 0
+        image_applied_level = 0
         if pig_id and pig_id not in self.variant_blocked_pig_ids:
             levels = self.ex_variants.get(pig_id, {})
             # 差分按等级从低到高逐字段覆盖。这样高等级只提供文案时，仍会继承
@@ -392,6 +394,7 @@ class RollPigResourceManager:
                     continue
                 if variant.image_path is not None:
                     image_path = variant.image_path
+                    image_applied_level = candidate_level
                 if variant.description is not None:
                     resolved_data["description"] = variant.description
                 if variant.analysis is not None:
@@ -405,6 +408,7 @@ class RollPigResourceManager:
             requested_level=requested_level,
             applied_level=applied_level,
             resource_version=self.resource_version,
+            image_applied_level=image_applied_level,
         )
 
     def available_variant_levels(self, pig_id: str) -> tuple[int, ...]:

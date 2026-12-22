@@ -19,6 +19,7 @@ import nonebot_plugin_localstore as localstore
 from .card_renderer import shutdown_card_renderer
 from .catalog_renderer import shutdown_catalog_renderer
 from .config import plugin_config
+from .help_card_renderer import shutdown_help_card_renderer
 from .data_manager import LocalStoreUnavailableError
 from .daily_protection import ProtectionRecoveryQueue, select_daily_protected_user_ids
 from .daily_report import (
@@ -59,6 +60,7 @@ background_resource_sync_tasks: set[asyncio.Task[None]] = set()
 background_maintenance_tasks: set[asyncio.Task[None]] = set()
 background_daily_report_tasks: set[asyncio.Task[None]] = set()
 daily_report_recovery_dates: set[str] = set()
+daily_report_running_dates: set[str] = set()
 pending_daily_report_recovery_dates: set[str] = set()
 DAILY_REPORT_INSTANCE_ID = uuid.uuid4().hex
 DAILY_REPORT_SCHEDULE_TIME = dt.time(23, 45)
@@ -99,6 +101,7 @@ async def shutdown_rollpig_runtime() -> None:
     await pighub_service.shutdown()
     await shutdown_yesterday_card_renderer()
     await shutdown_daily_report_card_renderer()
+    await shutdown_help_card_renderer()
     await shutdown_card_renderer()
     await shutdown_catalog_renderer()
     await store.close()
@@ -182,6 +185,8 @@ async def startup_data_maintenance() -> None:
     timezone=ROLLPIG_TIMEZONE,
     id="rollpig_data_maintenance",
     max_instances=1,
+    coalesce=True,
+    misfire_grace_time=300,
 )
 async def data_maintenance_job() -> None:
     """每天独立执行数据保留策略，不再依赖日报是否启用或当天是否活跃。"""
@@ -1059,7 +1064,16 @@ async def _deliver_daily_report_claim(
         return report_built, False, retry_at, result_status
 
 
-@scheduler.scheduled_job("cron", hour=23, minute=45, timezone=ROLLPIG_TIMEZONE, id="rollpig_daily_report")
+@scheduler.scheduled_job(
+    "cron",
+    hour=23,
+    minute=45,
+    timezone=ROLLPIG_TIMEZONE,
+    id="rollpig_daily_report",
+    max_instances=1,
+    coalesce=True,
+    misfire_grace_time=300,
+)
 async def daily_report_job(
     *,
     report_date: str | None = None,
@@ -1070,6 +1084,7 @@ async def daily_report_job(
     # 日期与截止点必须在随机延迟前固定；所有后端读取都使用同一截止点，
     # 23:45 后的新抽取和互动只能进入下一日实时功能，不能混入本期日报。
     report_date = report_date or rollpig_date_str()
+    daily_report_running_dates.add(report_date)
     protect_date = (dt.date.fromisoformat(report_date) + dt.timedelta(days=1)).isoformat()
     cutoff = dt.datetime.combine(
         dt.date.fromisoformat(report_date),
@@ -1081,10 +1096,14 @@ async def daily_report_job(
     delay = random.randint(0, 600) if random_delay_enabled else 0
     source = "定时" if random_delay_enabled else "启动恢复"
     logger.info(f"[猪圈日报] {source}触发，延迟 {delay} 秒后推送")
-    await asyncio.sleep(delay)
     protection_group_ids: list[str] = []
+    report_push_groups: list[str] = []
+    report_groups: set[str] = set()
+    unsettled_push_groups: set[str] = set()
+    pending_retry_groups: set[str] = set()
     protection_settlement_task: asyncio.Task[None] | None = None
     try:
+        await asyncio.sleep(delay)
         active_groups = await store.get_active_group_ids(report_date)
         if not active_groups:
             logger.info("[猪圈日报] 今日无活跃群，跳过推送")
@@ -1131,11 +1150,13 @@ async def daily_report_job(
             return
 
         delivery_bots = await resolve_daily_report_bots(report_push_groups)
+        unsettled_push_groups.update(
+            group_id for group_id in report_push_groups if group_id not in delivery_bots
+        )
         if not delivery_bots:
             logger.warning("[猪圈日报] 无可用 Bot，跳过推送")
             return
 
-        report_groups: set[str] = set()
         sent_groups: set[str] = set()
         claimed_attempts = 0
 
@@ -1162,6 +1183,7 @@ async def daily_report_job(
                     # 同一批 claim 会顺序渲染和发送；一旦到达硬截止点，当前及
                     # 后续租约都必须主动释放，不能让慢群拖着整批越界投递。
                     for remaining_claim in claim_result.claims[index:]:
+                        unsettled_push_groups.add(remaining_claim.group_id)
                         transition = await _transition_daily_report_safely(
                             remaining_claim,
                             "release",
@@ -1195,6 +1217,17 @@ async def daily_report_job(
                 )
                 if report_built:
                     report_groups.add(claim.group_id)
+                    unsettled_push_groups.discard(claim.group_id)
+                    pending_retry_groups.discard(claim.group_id)
+                elif result_status == "skipped":
+                    pending_retry_groups.discard(claim.group_id)
+                    if is_group_rollpig_enabled(claim.group_id) and not is_daily_report_enabled(claim.group_id):
+                        unsettled_push_groups.add(claim.group_id)
+                elif result_status in {"failed", "uncertain"}:
+                    pending_retry_groups.discard(claim.group_id)
+                    unsettled_push_groups.add(claim.group_id)
+                elif retry_at:
+                    pending_retry_groups.add(claim.group_id)
                 if sent:
                     sent_groups.add(claim.group_id)
                 if retry_at:
@@ -1212,6 +1245,8 @@ async def daily_report_job(
             # 旧 Bot 对象把恢复任务发往已经断开的连接。
             delivery_bots = await resolve_daily_report_bots(report_push_groups)
 
+        unsettled_push_groups.update(pending_retry_groups - report_groups)
+
         if claimed_attempts == 0:
             logger.info("[猪圈日报] 当前群日报已由其他实例完成，或没有可安全领取的任务")
         else:
@@ -1220,12 +1255,33 @@ async def daily_report_job(
                 f"累计领取 {claimed_attempts} 次，候选群 {len(report_push_groups)} 个"
             )
     except CloudStoreError as error:
+        unsettled_push_groups.update(
+            group_id for group_id in report_push_groups if group_id not in report_groups
+        )
         logger.warning(f"[猪圈日报] 云端账本暂时不可用，跳过本轮推送: {error}")
     except Exception as error:
+        unsettled_push_groups.update(
+            group_id for group_id in report_push_groups if group_id not in report_groups
+        )
         logger.error(f"[猪圈日报] 任务异常: {error}")
     finally:
         if protection_settlement_task is not None:
             await protection_settlement_task
+        fallback_groups = sorted(
+            group_id
+            for group_id in unsettled_push_groups
+            if group_id not in report_groups and is_group_rollpig_enabled(group_id)
+        )
+        if fallback_groups:
+            await settle_daily_protections_safely(
+                fallback_groups,
+                date_str=report_date,
+                protect_date=protect_date,
+                cutoff_at=cutoff_at,
+            )
+        daily_report_running_dates.discard(report_date)
+        if report_date in pending_daily_report_recovery_dates and report_date not in daily_report_recovery_dates:
+            schedule_daily_report_recovery(report_date)
 
 
 # ================================ 日报启动恢复 ================================ #
@@ -1280,7 +1336,7 @@ def schedule_daily_report_recovery(report_date: str) -> None:
 
     if not report_date:
         return
-    if report_date in daily_report_recovery_dates:
+    if report_date in daily_report_recovery_dates or report_date in daily_report_running_dates:
         # 当前任务解析过 Bot 路由后，新连接可能带来此前不可达的群。记录一次
         # 待重跑即可；多个连接事件会自然合并，不并发创建重复恢复任务。
         pending_daily_report_recovery_dates.add(report_date)

@@ -36,6 +36,7 @@ from .card_renderer import (
     _resolve_font_path,
     _tokenize_text,
     get_noto_emoji_source,
+    load_truetype_font,
 )
 from .catalog_renderer import catalog_render_budget
 from .config import plugin_config
@@ -395,7 +396,7 @@ class PillowCardRenderer:
             font_path = self._font_paths[role]
             fallback_path = self._default_font_paths[role]
             try:
-                self._font_cache[key] = ImageFont.truetype(str(font_path), pixel_size)
+                self._font_cache[key] = load_truetype_font(font_path, pixel_size)
             except (OSError, ValueError) as error:
                 if font_path == fallback_path:
                     raise
@@ -407,7 +408,7 @@ class PillowCardRenderer:
                     )
                     self._font_fallback_warned.add(role)
                 self._font_paths[role] = fallback_path
-                self._font_cache[key] = ImageFont.truetype(str(fallback_path), pixel_size)
+                self._font_cache[key] = load_truetype_font(fallback_path, pixel_size)
         return self._font_cache[key]
 
     def _asset(self, name: str) -> Image.Image:
@@ -922,6 +923,8 @@ class PillowCardRenderer:
         name: str,
         stage: Box,
         unit: float,
+        alpha_box: tuple[int, int, int, int] | None = None,
+        allow_blank: bool = False,
     ) -> None:
         """把已经解码的静态帧放入角色舞台，供 PNG 与 GIF 共用同一套 contain 规则。"""
 
@@ -935,10 +938,12 @@ class PillowCardRenderer:
                 rendered.close()
             return
 
-        alpha_box = asset.getchannel("A").getbbox()
-        if alpha_box is None:
+        effective_box = alpha_box if alpha_box is not None else asset.getchannel("A").getbbox()
+        if effective_box is None:
+            if allow_blank:
+                return
             raise ValueError(f"角色素材没有可见像素: {name}")
-        cropped = asset.crop(alpha_box)
+        cropped = asset.crop(effective_box)
         try:
             max_width = self._px(500, unit)
             max_height = self._px(448, unit)
@@ -967,6 +972,8 @@ class PillowCardRenderer:
         *,
         width: int,
         name: str,
+        alpha_box: tuple[int, int, int, int] | None = None,
+        allow_blank: bool = False,
     ) -> Image.Image:
         """把一帧角色叠到已完成的静态卡片上；GIF 无需逐帧重画文字和背景。"""
 
@@ -981,6 +988,8 @@ class PillowCardRenderer:
                 name=name,
                 stage=stage,
                 unit=width / BASE_WIDTH,
+                alpha_box=alpha_box,
+                allow_blank=allow_blank,
             )
             return canvas.convert("RGB")
         finally:
@@ -1872,6 +1881,28 @@ def _encode_png(image: Image.Image) -> bytes:
     return output.getvalue()
 
 
+def _union_hero_alpha_bbox(
+    frames: tuple[tuple[Image.Image, int], ...],
+) -> tuple[int, int, int, int] | None:
+    """计算整段动画所有可见帧的联合包围盒，避免逐帧裁剪导致缩放跳动。"""
+
+    union: tuple[int, int, int, int] | None = None
+    for hero_frame, _duration in frames:
+        bbox = hero_frame.getchannel("A").getbbox()
+        if bbox is None:
+            continue
+        if union is None:
+            union = bbox
+        else:
+            union = (
+                min(union[0], bbox[0]),
+                min(union[1], bbox[1]),
+                max(union[2], bbox[2]),
+                max(union[3], bbox[3]),
+            )
+    return union
+
+
 def _build_gif_palette(
     renderer: PillowCardRenderer,
     base_image: Image.Image,
@@ -1879,6 +1910,7 @@ def _build_gif_palette(
     frames: tuple[tuple[Image.Image, int], ...],
     *,
     hero_name: str,
+    alpha_box: tuple[int, int, int, int] | None,
 ) -> Image.Image:
     """用整卡缩略图构造共享调色板，避免常驻一批 RGB 全尺寸帧。"""
 
@@ -1902,6 +1934,8 @@ def _build_gif_palette(
                 hero_frame,
                 width=YESTERDAY_CARD_WIDTH,
                 name=hero_name,
+                alpha_box=alpha_box,
+                allow_blank=True,
             )
             try:
                 sample = composed.resize((sample_size, sample_size), Image.Resampling.LANCZOS)
@@ -1926,12 +1960,14 @@ def _encode_animated_card(
 ) -> bytes:
     """逐帧叠加角色并立即量化；只保留单字节索引帧控制内存峰值。"""
 
+    union_alpha_box = _union_hero_alpha_bbox(frames)
     palette = _build_gif_palette(
         renderer,
         base_image,
         layout,
         frames,
         hero_name=hero_name,
+        alpha_box=union_alpha_box,
     )
     output_frames: list[Image.Image] = []
     durations: list[int] = []
@@ -1943,6 +1979,8 @@ def _encode_animated_card(
                 hero_frame,
                 width=YESTERDAY_CARD_WIDTH,
                 name=hero_name,
+                alpha_box=union_alpha_box,
+                allow_blank=True,
             )
             try:
                 output_frames.append(

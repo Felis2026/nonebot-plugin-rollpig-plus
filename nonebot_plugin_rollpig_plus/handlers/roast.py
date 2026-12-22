@@ -10,6 +10,7 @@ from ..roast_flow import (
     build_member_roast_outcome,
     build_self_roast_data,
     detect_force_roast_mode,
+    ensure_food_pigs_available,
     format_roast_outcome_log,
     format_cooldown_message,
     pick_force_limit_text,
@@ -457,6 +458,12 @@ async def _handle_member_roast(matcher: Matcher, bot: Bot, event: GroupMessageEv
         await matcher.finish(MessageSegment.reply(event.message_id) + block_text)
         return
 
+    try:
+        ensure_food_pigs_available()
+    except RoastFoodMissingError as e:
+        await matcher.finish(str(e))
+        return
+
     # 模式化限制/计数
     if force_mode == "normal":
         if not await store.consume_force_usage(attacker_id):
@@ -628,6 +635,12 @@ async def _(bot: Bot, event: GroupMessageEvent):
     block_text = pick_random_target_block_text(target_name, target_pig)
     if block_text:
         await cmd_random_roast.finish(MessageSegment.reply(event.message_id) + block_text)
+        return
+
+    try:
+        ensure_food_pigs_available()
+    except RoastFoodMissingError as e:
+        await cmd_random_roast.finish(str(e))
         return
 
     # 只有可实际进入烧烤判定的目标才消耗次数；数据异常、保护和特殊形态拦截均不应扣次。
