@@ -6,13 +6,78 @@ from nonebot.log import logger
 from nonebot.params import CommandArg
 
 from ..data_manager import LocalStoreUnavailableError
+from ..help_card_renderer import HelpCardRole, build_help_fallback_text, render_help_card_image
 from ..helpers import command_has_no_argument, guard_group_enabled, guard_store_errors, is_superuser_user
 from ..jobs import latest_daily_report_query_date, render_latest_daily_report_query_card
+from ..resource_manager import pig_resource_manager
 from ..runtime import (
     get_daily_report_group_status,
     set_daily_report_group_enabled,
 )
 from ..store.cloud import CloudStoreError
+
+
+# ================================ 猪圈手册帮助卡片 ================================ #
+
+
+cmd_help = on_command(
+    "小猪帮助",
+    aliases={"猪圈帮助", "小猪指南", "今日小猪帮助", "猪圈手册"},
+    rule=command_has_no_argument,
+    block=True,
+)
+
+
+def _resolve_help_role(event: Event) -> HelpCardRole:
+    """按触发者身份决定手册卡片是否附带群管理或维护指令区块。"""
+
+    if is_superuser_user(str(event.user_id)):
+        return "maintainer"
+    if isinstance(event, GroupMessageEvent) and getattr(event.sender, "role", "") in {"admin", "owner"}:
+        return "group_admin"
+    return "member"
+
+
+def _active_ex_variant_count() -> int:
+    """统计当前资源快照中实际生效的 EX 差分档位总数。"""
+
+    blocked = pig_resource_manager.variant_blocked_pig_ids
+    return sum(
+        len(levels)
+        for pig_id, levels in pig_resource_manager.ex_variants.items()
+        if pig_id not in blocked
+    )
+
+
+@cmd_help.handle()
+@guard_group_enabled(cmd_help)
+async def _(event: Event):
+    """生成并发送奶油粉「猪圈手册」一图流，渲染异常时降级为对应权限的文字版。"""
+
+    reply = _event_reply(event)
+    role = _resolve_help_role(event)
+    pig_count = len(pig_resource_manager.pig_list)
+    ex_variant_count = _active_ex_variant_count()
+    hero_image_path = pig_resource_manager.find_image_file("study-pig")
+
+    try:
+        image_bytes = await render_help_card_image(
+            role=role,
+            pig_count=pig_count,
+            ex_variant_count=ex_variant_count,
+            hero_image_path=hero_image_path,
+        )
+    except Exception as error:
+        logger.warning(f"rollpig 帮助卡片渲染失败，已降级纯文字回复: role={role} error={error}")
+        fallback_text = build_help_fallback_text(
+            role=role,
+            pig_count=pig_count,
+            ex_variant_count=ex_variant_count,
+        )
+        await cmd_help.finish(reply + fallback_text)
+        return
+
+    await cmd_help.finish(reply + MessageSegment.image(image_bytes))
 
 
 # ================================ 猪圈日报主动查询 ================================ #

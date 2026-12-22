@@ -19,6 +19,7 @@ import nonebot_plugin_localstore as localstore
 from .card_renderer import shutdown_card_renderer
 from .catalog_renderer import shutdown_catalog_renderer
 from .config import plugin_config
+from .help_card_renderer import shutdown_help_card_renderer
 from .data_manager import LocalStoreUnavailableError
 from .daily_protection import ProtectionRecoveryQueue, select_daily_protected_user_ids
 from .daily_report import (
@@ -100,6 +101,7 @@ async def shutdown_rollpig_runtime() -> None:
     await pighub_service.shutdown()
     await shutdown_yesterday_card_renderer()
     await shutdown_daily_report_card_renderer()
+    await shutdown_help_card_renderer()
     await shutdown_card_renderer()
     await shutdown_catalog_renderer()
     await store.close()
