@@ -1415,24 +1415,35 @@ class YesterdayCardRendererTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual([token.text for token in tokens], ["A", family_emoji, "B"])
 
-        canvas = Image.new("RGBA", (180, 100), (255, 255, 255, 255))
+        canvas = Image.new("RGBA", (240, 100), (255, 255, 255, 255))
         try:
             renderer._draw_text(
                 canvas,
                 ImageDraw.Draw(canvas),
-                (yesterday_card_module.TextSpan("🐷", yesterday_card_module.BODY_INK),),
+                (yesterday_card_module.TextSpan("大🐷", yesterday_card_module.BODY_INK),),
                 "body",
                 40,
-                yesterday_card_module.Box(10, 10, 140, 60),
+                yesterday_card_module.Box(10, 10, 200, 60),
                 60,
                 1,
             )
-            self.assertTrue(
-                any(
-                    red > 240 and 80 < green < 230 and 80 < blue < 220 and alpha > 200
-                    for red, green, blue, alpha in canvas.getdata()
-                )
-            )
+            ink_ys = [
+                y
+                for y in range(canvas.height)
+                for x in range(10, 52)
+                if (px := canvas.getpixel((x, y)))[0] < 140 and px[1] < 140 and px[2] < 140
+            ]
+            pink_ys = [
+                y
+                for y in range(canvas.height)
+                for x in range(45, 110)
+                if (px := canvas.getpixel((x, y)))[0] > 240 and 80 < px[1] < 230 and 80 < px[2] < 220 and px[3] > 200
+            ]
+            self.assertTrue(ink_ys)
+            self.assertTrue(pink_ys)
+            ink_center = (min(ink_ys) + max(ink_ys)) / 2.0
+            emoji_center = (min(pink_ys) + max(pink_ys)) / 2.0
+            self.assertLessEqual(abs(emoji_center - ink_center), 4.0)
         finally:
             canvas.close()
 

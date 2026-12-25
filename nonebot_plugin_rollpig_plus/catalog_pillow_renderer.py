@@ -8,16 +8,14 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from nonebot.log import logger
-from pilmoji import Pilmoji
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 from .card_renderer import (
     EMOJI_SCALE_FACTOR,
-    _has_emoji_candidate,
+    _emoji_spans,
     _measure_text,
-    _normalize_extra_emoji_symbols,
     _truncate_to_width,
-    get_noto_emoji_source,
+    draw_text_with_emoji,
 )
 
 
@@ -191,41 +189,22 @@ class CatalogRenderer:
         stroke_width: int = 0,
         stroke_fill: tuple[int, int, int, int] | None = None,
     ) -> None:
-        """绘制单行文字；含 Emoji 时复用普通卡片的内置 Noto 贴图源。"""
+        """绘制单行文字；含 Emoji 时复用普通卡片的内置 Noto 贴图统一混排。"""
 
-        if _has_emoji_candidate(text):
-            source = get_noto_emoji_source()
-            if source is not None:
-                try:
-                    render_text = _normalize_extra_emoji_symbols(text)
-                    # 图鉴会先超采样再缩回 1×，偏移量也必须同步放大，
-                    # 否则 Emoji 在 2×/3× 模式下会相对中文基线偏低。
-                    emoji_offset = (0, self._v(-1))
-                    with Pilmoji(
-                        canvas,
-                        source=source,
-                        render_discord_emoji=False,
-                        emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                        emoji_position_offset=emoji_offset,
-                    ) as pilmoji:
-                        pilmoji.text(
-                            position,
-                            render_text,
-                            fill=fill,
-                            font=font,
-                            anchor=anchor,
-                            spacing=0,
-                            stroke_width=stroke_width,
-                            stroke_fill=stroke_fill,
-                            emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                            emoji_position_offset=emoji_offset,
-                        )
-                    return
-                except Exception as error:
-                    logger.debug(
-                        f"RollPig 图鉴 pilmoji 绘制失败，回退普通字体: "
-                        f"text={text!r}, error={error}"
-                    )
+        if _emoji_spans(text):
+            draw_text_with_emoji(
+                canvas,
+                ImageDraw.Draw(canvas),
+                position,
+                text,
+                font=font,
+                fill=fill,
+                anchor=anchor,
+                stroke_width=stroke_width,
+                stroke_fill=stroke_fill,
+                emoji_scale_factor=EMOJI_SCALE_FACTOR,
+            )
+            return
 
         ImageDraw.Draw(canvas).text(
             position,
@@ -482,7 +461,7 @@ class CatalogRenderer:
         # 原模板很轻的文字分离感，避免猪名显得发黑、过重。
         # Emoji 是彩色贴图，重复绘制白色分离层只会造成一像素重影；
         # 纯文字猪名继续保留原模板的轻微白色下层。
-        if not _has_emoji_candidate(name):
+        if not _emoji_spans(name):
             self._draw_text(
                 canvas,
                 self._xy(left + 74, top + 69),

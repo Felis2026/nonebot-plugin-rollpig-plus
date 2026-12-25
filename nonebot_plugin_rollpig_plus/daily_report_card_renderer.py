@@ -12,17 +12,16 @@ from pathlib import Path
 from typing import Iterable, Literal, Mapping, Sequence
 
 from nonebot.log import logger
-from pilmoji import Pilmoji
-from pilmoji.helpers import getsize as pilmoji_getsize
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 from .card_renderer import (
     EMOJI_SCALE_FACTOR,
-    _has_emoji_candidate,
-    _normalize_extra_emoji_symbols,
+    _emoji_spans,
     _tokenize_text,
+    draw_text_with_emoji,
     get_noto_emoji_source,
     load_truetype_font,
+    measure_text_with_emoji,
 )
 from .config import plugin_config
 from .roast_statistics import count_roasted_users
@@ -340,7 +339,7 @@ class DailyReportCardRenderer:
 
         units: list[str] = []
         for token in _tokenize_text(text):
-            if _has_emoji_candidate(token):
+            if _emoji_spans(token):
                 units.append(token)
             else:
                 units.extend(token)
@@ -348,20 +347,11 @@ class DailyReportCardRenderer:
 
     @staticmethod
     def _measure_text(text: str, font: ImageFont.ImageFont) -> float:
-        """按 Pilmoji 实际贴图宽度测量 Emoji；失败时退回 Pillow 字宽。"""
+        """按内置 Noto Emoji 贴图宽度与 Pillow 字宽统一测量单行文本。"""
 
-        if text and _has_emoji_candidate(text) and get_noto_emoji_source() is not None:
-            try:
-                width, _ = pilmoji_getsize(
-                    _normalize_extra_emoji_symbols(text),
-                    font=font,
-                    spacing=0,
-                    emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                )
-                return float(width)
-            except Exception as error:
-                logger.debug(f"RollPig 日报 Emoji 测量失败，回退普通字体: text={text!r} error={error}")
-        return float(font.getlength(text))
+        if not text:
+            return 0.0
+        return measure_text_with_emoji(text, font, emoji_scale_factor=EMOJI_SCALE_FACTOR)
 
     @staticmethod
     def _draw_text_with_emoji(
@@ -375,39 +365,24 @@ class DailyReportCardRenderer:
         anchor: str,
         stroke_width: int = 0,
         stroke_fill: tuple[int, int, int, int] | None = None,
-        emoji_position_offset_y: float = -2,
     ) -> None:
-        """复用现有 Noto Emoji ZIP 混排；资源异常时保持普通文字降级。"""
+        """复用内置 Noto Emoji ZIP 统一混排；资源缺失时自动降级普通文字。"""
 
-        if text and _has_emoji_candidate(text):
-            source = get_noto_emoji_source()
-            canvas = getattr(draw, "_image", None)
-            if source is not None and isinstance(canvas, Image.Image):
-                try:
-                    emoji_offset = (0, int(round(emoji_position_offset_y * unit)))
-                    with Pilmoji(
-                        canvas,
-                        source=source,
-                        draw=draw,
-                        render_discord_emoji=False,
-                        emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                        emoji_position_offset=emoji_offset,
-                    ) as emoji_drawer:
-                        emoji_drawer.text(
-                            position,
-                            _normalize_extra_emoji_symbols(text),
-                            font=font,
-                            fill=fill,
-                            anchor=anchor,
-                            spacing=0,
-                            stroke_width=stroke_width,
-                            stroke_fill=stroke_fill,
-                            emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                            emoji_position_offset=emoji_offset,
-                        )
-                    return
-                except Exception as error:
-                    logger.debug(f"RollPig 日报 Emoji 绘制失败，回退普通字体: text={text!r} error={error}")
+        canvas = getattr(draw, "_image", None)
+        if text and isinstance(canvas, Image.Image) and _emoji_spans(text):
+            draw_text_with_emoji(
+                canvas,
+                draw,
+                position,
+                text,
+                font=font,
+                fill=fill,
+                anchor=anchor,
+                stroke_width=stroke_width,
+                stroke_fill=stroke_fill,
+                emoji_scale_factor=EMOJI_SCALE_FACTOR,
+            )
+            return
         draw.text(
             position,
             text,
@@ -1114,10 +1089,10 @@ class DailyReportCardRenderer:
             return
 
         # ================================ Emoji 居中绘制 ================================ #
-        # Pilmoji 不能参与逐字 tracking；动态昵称本身不使用 tracking，因此先在
+        # 彩色 Emoji 贴图不能参与逐字 tracking；动态昵称本身不使用 tracking，因此先在
         # 整行分支按 Emoji 实际宽度定位，再复用统一 Emoji 绘制入口。若继续落到
         # Pillow 的普通 draw.text，ZWJ 家庭 Emoji 会被正文中文字体画成一串方框。
-        if not tracking and _has_emoji_candidate(text):
+        if not tracking and _emoji_spans(text):
             text_width = self._measure_text(text, font)
             target_x = x * unit
             if horizontal == "left":
@@ -1188,7 +1163,6 @@ class DailyReportCardRenderer:
         line_height: float,
         unit: float,
         max_lines: int | None = None,
-        emoji_position_offset_y: float = -6,
     ) -> None:
         lines = self._wrap_rich(spans, size, box.width, unit)
         if max_lines is not None:
@@ -1206,21 +1180,16 @@ class DailyReportCardRenderer:
                 font = self.fonts.get(token.role, size, unit)
                 ascent, descent = font.getmetrics()
                 baseline = line_top + (line_height * unit - ascent - descent) / 2 + ascent
-                # Pilmoji 对“文字+Emoji”混合字符串和纯 Emoji 的基线算法不同。
-                # 绘制时统一拆成独立单元，既保留 token 的整体换行约束，也避免
-                # 同一昵称因模板切分方式不同而在不同卡片中上下漂移。
-                for segment in _tokenize_text(token.text):
-                    self._draw_text_with_emoji(
-                        draw,
-                        (cursor_x, baseline),
-                        segment,
-                        font=font,
-                        fill=(*token.color, 255),
-                        unit=unit,
-                        anchor="ls",
-                        emoji_position_offset_y=emoji_position_offset_y,
-                    )
-                    cursor_x += self._measure_text(segment, font)
+                self._draw_text_with_emoji(
+                    draw,
+                    (cursor_x, baseline),
+                    token.text,
+                    font=font,
+                    fill=(*token.color, 255),
+                    unit=unit,
+                    anchor="ls",
+                )
+                cursor_x += self._measure_text(token.text, font)
 
     def _distressed_text(
         self,
@@ -1629,7 +1598,6 @@ class DailyReportCardRenderer:
                 29,
                 43,
                 unit,
-                emoji_position_offset_y=-24,
             )
 
             tag_y = headline_box.y + 56 + text_height + 19

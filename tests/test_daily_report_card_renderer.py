@@ -581,65 +581,67 @@ class DailyReportCardRendererTests(unittest.TestCase):
         self.assertTrue(colored_pixels)
         self.assertTrue(any(color != BLUE for color in colored_pixels))
 
-    def test_rich_text_uses_its_own_emoji_baseline_offset(self) -> None:
-        canvas = Image.new("RGBA", (480, 180), (0, 0, 0, 0))
+    def test_rich_text_aligns_emoji_vertically_across_font_sizes(self) -> None:
+        from nonebot_plugin_rollpig_plus.daily_report_card_renderer import Box
+
+        for size, line_height in ((29, 43), (20, 30)):
+            with self.subTest(size=size):
+                canvas = Image.new("RGBA", (600, 160), (255, 255, 255, 255))
+                draw = ImageDraw.Draw(canvas)
+                try:
+                    self.renderer._draw_rich(
+                        draw,
+                        (RichSpan("大🐷国", INK, True),),
+                        Box(20, 20, 260, line_height),
+                        size,
+                        line_height,
+                        2,
+                    )
+                    # 左端“大”为黑色墨水，中间“🐷”为粉色彩色像素；两者垂直中心应基本一致。
+                    ink_ys = [
+                        y
+                        for y in range(canvas.height)
+                        for x in range(30, 95)
+                        if (px := canvas.getpixel((x, y)))[0] < 120 and px[1] < 120 and px[2] < 120
+                    ]
+                    pink_ys = [
+                        y
+                        for y in range(canvas.height)
+                        for x in range(85, 210)
+                        if (px := canvas.getpixel((x, y)))[0] > 235 and px[1] < 200 and px[2] < 200
+                    ]
+                    self.assertTrue(ink_ys)
+                    self.assertTrue(pink_ys)
+                    ink_center = (min(ink_ys) + max(ink_ys)) / 2.0
+                    emoji_center = (min(pink_ys) + max(pink_ys)) / 2.0
+                    self.assertLessEqual(abs(emoji_center - ink_center), 4.0)
+                finally:
+                    canvas.close()
+
+    def test_ranking_banner_diamond_stays_monochrome_ink(self) -> None:
+        canvas = Image.new("RGBA", (640, 120), (255, 255, 255, 255))
         draw = ImageDraw.Draw(canvas)
         try:
-            with patch.object(self.renderer, "_draw_text_with_emoji") as draw_emoji:
-                self.renderer._draw_rich(
-                    draw,
-                    (RichSpan("Felis🐷", INK, True),),
-                    self.renderer.build_layout(build_daily_report_card_data(_full_report())).boxes[
-                        "stats"
-                    ],
-                    29,
-                    43,
-                    2,
-                )
-            self.assertEqual(draw_emoji.call_args.kwargs["emoji_position_offset_y"], -6)
+            self.renderer._ink_centered_text(
+                draw,
+                "♦ 猪圈名人堂 ♦",
+                160,
+                30,
+                28,
+                INK,
+                2,
+                "display",
+                "center",
+            )
+            # 装饰菱形 ♦ 不应被渲染成彩色扑克红菱形 Emoji。
+            red_pixels = [
+                px
+                for px in canvas.get_flattened_data()
+                if px[0] > 180 and px[1] < 90 and px[2] < 90
+            ]
+            self.assertEqual(red_pixels, [])
         finally:
             canvas.close()
-
-    def test_rich_text_splits_mixed_emoji_tokens_before_drawing(self) -> None:
-        canvas = Image.new("RGBA", (480, 180), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(canvas)
-        try:
-            with patch.object(self.renderer, "_draw_text_with_emoji") as draw_emoji:
-                self.renderer._draw_rich(
-                    draw,
-                    (RichSpan("Felis🐷", INK, True),),
-                    self.renderer.build_layout(build_daily_report_card_data(_full_report())).boxes[
-                        "stats"
-                    ],
-                    29,
-                    43,
-                    2,
-                    emoji_position_offset_y=-24,
-                )
-            self.assertEqual(
-                [call.args[2] for call in draw_emoji.call_args_list],
-                ["Felis", "🐷"],
-            )
-            self.assertTrue(
-                all(
-                    call.kwargs["emoji_position_offset_y"] == -24
-                    for call in draw_emoji.call_args_list
-                )
-            )
-        finally:
-            canvas.close()
-
-    def test_headline_uses_a_separate_emoji_baseline_offset(self) -> None:
-        data = build_daily_report_card_data(_full_report())
-        with patch.object(self.renderer, "_draw_rich") as draw_rich:
-            image, _ = self.renderer.render(data, width=512, supersample=1)
-        image.close()
-        self.assertTrue(
-            any(
-                call.kwargs.get("emoji_position_offset_y") == -24
-                for call in draw_rich.call_args_list
-            )
-        )
 
     def test_emoji_nickname_renders_with_existing_emoji_archive(self) -> None:
         self.assertIsNotNone(get_noto_emoji_source())

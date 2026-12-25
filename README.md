@@ -405,4 +405,4 @@ Copyright (c) 2025-2026 Felis
 内置资源及云端资源并非全部由单一作者创作，也不统一适用插件代码的 MIT License。
 资源来源和授权条件请以 [rollpig-resources](https://github.com/Felis2026/rollpig-resources) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 中的实际说明为准。
 
-普通卡片、图鉴、昨日回顾卡正文及猪圈日报动态内容默认使用 Source Han Sans SC Medium，并通过 `pilmoji` 与 Google Noto Emoji 渲染彩色 Emoji。猪圈日报的固定报头和栏目标题使用内置的 Noto Serif SC 轻量子集；相关第三方许可见 `THIRD_PARTY_NOTICES.md`。
+普通卡片、图鉴、昨日回顾卡正文及猪圈日报动态内容默认使用 Source Han Sans SC Medium，并通过 `emoji` 分词与 Google Noto Emoji 本地贴图渲染彩色 Emoji。猪圈日报的固定报头和栏目标题使用内置的 Noto Serif SC 轻量子集；相关第三方许可见 `THIRD_PARTY_NOTICES.md`。

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -15,11 +16,9 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any, Mapping
 
+import emoji as emoji_lib
 from nonebot.log import logger
 import nonebot_plugin_localstore as localstore
-from pilmoji import Pilmoji
-from pilmoji.helpers import EMOJI_REGEX, getsize as pilmoji_getsize
-from pilmoji.source import BaseSource
 from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence
 
 RESOURCE_DIR = Path(__file__).parent / "resource"
@@ -48,7 +47,7 @@ GIF_SOURCE_CACHE_MAX_BYTES = 24 * 1024 * 1024
 # 固定卡片只按磁盘总字节淘汰，不另设条目数上限。
 CARD_DISK_CACHE_MAX_BYTES = 64 * 1024 * 1024
 # 修改卡片布局或编码规则时必须递增；源图、文案、字体和 Emoji 已各自包含内容指纹。
-CARD_CACHE_VERSION = 6
+CARD_CACHE_VERSION = 7
 CARD_DISK_CACHE_MAGIC = b"ROLLPIG-CARD-CACHE-V1\n"
 CARD_DISK_CACHE_HEADER_MAX_BYTES = 4096
 CARD_CACHE_DIR = localstore.get_plugin_cache_dir() / "cards"
@@ -83,11 +82,16 @@ CREDIT_DOUBLE_USABLE_HEIGHT = 688
 PLACEHOLDER_BG = (255, 226, 239, 255)
 PLACEHOLDER_FG = (154, 92, 135, 255)
 EMOJI_SCALE_FACTOR = 1.08
-EMOJI_POSITION_OFFSET = (0, -2)
 EXTRA_EMOJI_SYMBOLS = {
     # pig.json 中少量文本音乐符号不是标准 Emoji，中文字体又可能缺字；渲染时映射为 Noto Emoji 音符，不修改原始文案数据。
     "\u266a": "\U0001f3b5",
 }
+if any(len(src) != 1 or len(dst) != 1 for src, dst in EXTRA_EMOJI_SYMBOLS.items()):
+    raise ValueError("EXTRA_EMOJI_SYMBOLS 仅支持单字符等长映射，避免破坏原串切片下标")
+_TEXT_PRESENTATION_SELECTOR = "\ufe0e"
+# 常见昵称/文案中不带 FE0F 也会被视作表情的 BMP 字符白名单；
+# 其余 BMP 符号（如 ©/®/™/♦/♥/↔/♂/♀）在未显式带 FE0F 时保持普通文字排版，避免污染正文与日报装饰符。
+_UNQUALIFIED_BMP_EMOJI_ALLOWLIST = frozenset({"\u2764", "\u263a", "\u2639", "\u2763"})
 PACKAGE_FONT_DIR = RESOURCE_DIR / "fonts"
 
 
@@ -202,7 +206,7 @@ def _noto_asset_candidates(emoji_text: str) -> tuple[str, ...]:
     return (exact_asset, stripped_asset)
 
 
-class ZipNotoEmojiSource(BaseSource):
+class ZipNotoEmojiSource:
     """从内置 ZIP 按需读取 Noto Emoji PNG，避免运行时联网和仓库碎文件。"""
 
     def __init__(self, zip_path: Path = NOTO_EMOJI_ZIP_PATH) -> None:
@@ -220,15 +224,23 @@ class ZipNotoEmojiSource(BaseSource):
         except KeyError:
             return None
 
-    def get_emoji(self, emoji: str, /) -> BytesIO | None:
-        for asset_name in _noto_asset_candidates(emoji):
+    def _lookup_asset_bytes(self, emoji_text: str) -> bytes | None:
+        for asset_name in _noto_asset_candidates(emoji_text):
             data = self._read_asset(asset_name)
             if data is not None:
-                return BytesIO(data)
-        logger.debug(f"RollPig Noto Emoji 资源缺失，回退普通字体绘制: emoji={emoji!r}")
+                return data
         return None
 
-    def get_discord_emoji(self, id: int, /) -> BytesIO | None:
+    def has_emoji(self, emoji_text: str) -> bool:
+        """判断内置 Noto Emoji ZIP 中是否存在对应 PNG 贴图。"""
+
+        return self._lookup_asset_bytes(emoji_text) is not None
+
+    def get_emoji(self, emoji_text: str, /) -> BytesIO | None:
+        data = self._lookup_asset_bytes(emoji_text)
+        if data is not None:
+            return BytesIO(data)
+        logger.debug(f"RollPig Noto Emoji 资源缺失，回退普通字体绘制: emoji={emoji_text!r}")
         return None
 
     def close(self) -> None:
@@ -398,33 +410,325 @@ def _load_font(size: int, *, bold: bool = False) -> ImageFont.ImageFont:
 # ================================ 文本测量与换行 ================================ #
 
 
-def _measure_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> int:
-    """按实际像素测量文本宽度；Emoji 使用 pilmoji 的贴图宽度计入。"""
-
-    if not text:
-        return 0
-
-    if _has_emoji_candidate(text) and get_noto_emoji_source() is not None:
-        try:
-            render_text = _normalize_extra_emoji_symbols(text)
-            width, _ = pilmoji_getsize(render_text, font=font, spacing=0, emoji_scale_factor=EMOJI_SCALE_FACTOR)
-            return int(width)
-        except Exception as error:
-            logger.debug(f"RollPig pilmoji 文本测量失败，回退普通测量: text={text!r}, error={error}")
-
-    return _measure_plain_text(draw, text, font)
-
-
-def _measure_plain_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> int:
-    """测量非 Emoji 文本；Pillow 版本差异导致 textlength 失败时回退 bbox。"""
-
-    if not text:
-        return 0
+def _font_pixel_size(font: ImageFont.ImageFont) -> float:
+    size = getattr(font, "size", None)
+    if isinstance(size, (int, float)) and size > 0:
+        return float(size)
     try:
-        return int(draw.textlength(text, font=font))
+        bbox = font.getbbox("国")
+        return float(max(12, bbox[3] - bbox[1]))
     except Exception:
-        bbox = draw.textbbox((0, 0), text, font=font)
-        return max(0, bbox[2] - bbox[0])
+        return 16.0
+
+
+def _plain_segment_width(
+    text: str,
+    font: ImageFont.ImageFont,
+    draw: ImageDraw.ImageDraw | None = None,
+) -> float:
+    if not text:
+        return 0.0
+    try:
+        return float(font.getlength(text))
+    except Exception:
+        if draw is not None:
+            try:
+                return float(draw.textlength(text, font=font))
+            except Exception:
+                bbox = draw.textbbox((0, 0), text, font=font)
+                return float(max(0, bbox[2] - bbox[0]))
+        try:
+            bbox = font.getbbox(text)
+            return float(max(0, bbox[2] - bbox[0]))
+        except Exception:
+            return float(len(text)) * _font_pixel_size(font)
+
+
+def _sanitize_single_line_text(text: str) -> str:
+    """将单行原语入参中的换行符归一为空格，防止未清洗昵称在逐段单行混排时折行或触发锚点异常。"""
+
+    if "\n" not in text and "\r" not in text:
+        return text
+    return text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+
+
+def _split_emoji_runs(text: str) -> list[tuple[bool, str]]:
+    """把文本拆分为连续的 (是否为 Emoji, 片段) 列表；索引与原字符串等长。"""
+
+    if not text:
+        return []
+    spans = _emoji_spans(text)
+    if not spans:
+        return [(False, text)]
+    normalized = _normalize_extra_emoji_symbols(text)
+    runs: list[tuple[bool, str]] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            runs.append((False, normalized[cursor:start]))
+        runs.append((True, normalized[start:end]))
+        cursor = end
+    if cursor < len(normalized):
+        runs.append((False, normalized[cursor:]))
+    return runs
+
+
+def _has_renderable_emoji(text: str, source: ZipNotoEmojiSource | None) -> bool:
+    """判断文本中是否含有内置 Noto 图包可实际贴图渲染的 Emoji。"""
+
+    if source is None or not text or not _has_emoji_candidate(text):
+        return False
+    spans = _emoji_spans(text)
+    if not spans:
+        return False
+    normalized = _normalize_extra_emoji_symbols(text)
+    return any(source.has_emoji(normalized[start:end]) for start, end in spans)
+
+
+def measure_text_with_emoji(
+    text: str,
+    font: ImageFont.ImageFont,
+    *,
+    emoji_scale_factor: float = EMOJI_SCALE_FACTOR,
+    draw: ImageDraw.ImageDraw | None = None,
+) -> float:
+    """按真实字宽与内置 Noto Emoji 贴图宽度测量单行文本浮点宽度。"""
+
+    if not text:
+        return 0.0
+    text = _sanitize_single_line_text(text)
+    if not _has_emoji_candidate(text):
+        return _plain_segment_width(text, font, draw)
+
+    source = get_noto_emoji_source()
+    if source is None:
+        return _plain_segment_width(text, font, draw)
+
+    runs = _split_emoji_runs(text)
+    if len(runs) == 1 and not runs[0][0]:
+        return _plain_segment_width(text, font, draw)
+
+    emoji_width = float(round(emoji_scale_factor * _font_pixel_size(font)))
+    total_width = 0.0
+    for is_emoji, segment in runs:
+        if is_emoji and source.has_emoji(segment):
+            total_width += emoji_width
+        else:
+            total_width += _plain_segment_width(segment, font, draw)
+    return total_width
+
+
+def _resolve_shared_baseline_y(font: ImageFont.ImageFont, y: float, anchor_v: str) -> float:
+    """把 Pillow 垂直锚点统一换算为共享基线 (ls)，避免逐段混排上下漂移。"""
+
+    if anchor_v == "s":
+        return float(y)
+    if anchor_v in ("a", "m", "d"):
+        try:
+            bbox = font.getbbox(" ", anchor=f"l{anchor_v}")
+            return float(y) + float(bbox[1])
+        except Exception:
+            try:
+                ascent, descent = font.getmetrics()
+                if anchor_v == "a":
+                    return float(y) + float(ascent)
+                if anchor_v == "m":
+                    return float(y) + (ascent - descent) / 2.0
+                return float(y) - float(descent)
+            except Exception:
+                return float(y)
+    if anchor_v == "t":
+        try:
+            _, top, _, _ = font.getbbox("国", anchor="ls")
+            return float(y) - float(top)
+        except Exception:
+            try:
+                ascent, _ = font.getmetrics()
+                return float(y) + float(ascent)
+            except Exception:
+                return float(y)
+    if anchor_v == "b":
+        try:
+            _, _, _, bottom = font.getbbox("国", anchor="ls")
+            return float(y) - float(bottom)
+        except Exception:
+            try:
+                _, descent = font.getmetrics()
+                return float(y) - float(descent)
+            except Exception:
+                return float(y)
+    return float(y)
+
+
+def _alpha_composite_clipped(
+    canvas: Image.Image,
+    overlay: Image.Image,
+    dest: tuple[int, int],
+) -> None:
+    """将 RGBA 贴图安全合成到目标画布，自动裁切越界部分避免负坐标报错。"""
+
+    dest_x, dest_y = dest
+    canvas_w, canvas_h = canvas.size
+    overlay_w, overlay_h = overlay.size
+    src_x0 = max(0, -dest_x)
+    src_y0 = max(0, -dest_y)
+    src_x1 = min(overlay_w, canvas_w - dest_x)
+    src_y1 = min(overlay_h, canvas_h - dest_y)
+    if src_x0 >= src_x1 or src_y0 >= src_y1:
+        return
+    paste_x = max(0, dest_x)
+    paste_y = max(0, dest_y)
+    clipped = (
+        overlay
+        if (src_x0 == 0 and src_y0 == 0 and src_x1 == overlay_w and src_y1 == overlay_h)
+        else overlay.crop((src_x0, src_y0, src_x1, src_y1))
+    )
+    try:
+        if canvas.mode == "RGBA":
+            canvas.alpha_composite(clipped, (paste_x, paste_y))
+        else:
+            canvas.paste(clipped, (paste_x, paste_y), clipped)
+    finally:
+        if clipped is not overlay:
+            clipped.close()
+
+
+def draw_text_with_emoji(
+    canvas: Image.Image,
+    draw: ImageDraw.ImageDraw | None,
+    position: tuple[int | float, int | float],
+    text: str,
+    *,
+    font: ImageFont.ImageFont,
+    fill: tuple[int, int, int, int] | tuple[int, int, int],
+    anchor: str = "la",
+    stroke_width: int = 0,
+    stroke_fill: tuple[int, int, int, int] | tuple[int, int, int] | None = None,
+    emoji_scale_factor: float = EMOJI_SCALE_FACTOR,
+    emoji_offset_y: float = 0.0,
+) -> None:
+    """统一单行中英与彩色 Emoji 混排绘制。
+
+    文字段共享同一基线直接交给 Pillow 绘制；Emoji 段从内置 Noto PNG 按字体视觉墨水中心
+    垂直居中合成，彻底避免混排/纯 Emoji 基线分叉与空格占位水平漂移。
+    """
+
+    if not text:
+        return
+    text = _sanitize_single_line_text(text)
+    if not text:
+        return
+
+    drawer = draw if draw is not None else ImageDraw.Draw(canvas)
+    effective_anchor = anchor or "la"
+    if len(effective_anchor) != 2:
+        raise ValueError(f"anchor must be a 2 character string, got {effective_anchor!r}")
+
+    source = get_noto_emoji_source() if _has_emoji_candidate(text) else None
+    runs = _split_emoji_runs(text) if source is not None else [(False, text)]
+    has_renderable_emoji = source is not None and any(
+        is_emoji and source.has_emoji(segment) for is_emoji, segment in runs
+    )
+    if not has_renderable_emoji:
+        drawer.text(
+            position,
+            text,
+            font=font,
+            fill=fill,
+            anchor=effective_anchor,
+            stroke_width=stroke_width,
+            stroke_fill=stroke_fill,
+        )
+        return
+
+    anchor_h, anchor_v = effective_anchor[0], effective_anchor[1]
+    total_width = measure_text_with_emoji(
+        text,
+        font,
+        emoji_scale_factor=emoji_scale_factor,
+        draw=drawer,
+    )
+    x0 = float(position[0])
+    if anchor_h == "m":
+        cursor_x = x0 - total_width / 2.0
+    elif anchor_h == "r":
+        cursor_x = x0 - total_width
+    else:
+        cursor_x = x0
+
+    baseline_y = _resolve_shared_baseline_y(font, float(position[1]), anchor_v)
+    try:
+        _, cjk_top, _, cjk_bottom = font.getbbox("国", anchor="ls")
+        ink_center_y = baseline_y + (cjk_top + cjk_bottom) / 2.0
+    except Exception:
+        try:
+            ascent, descent = font.getmetrics()
+            ink_center_y = baseline_y - (ascent - descent) / 2.0
+        except Exception:
+            ink_center_y = baseline_y - _font_pixel_size(font) / 2.0
+
+    emoji_width = max(1, round(emoji_scale_factor * _font_pixel_size(font)))
+    supports_ls = isinstance(font, ImageFont.FreeTypeFont)
+
+    for is_emoji, segment in runs:
+        if is_emoji and source is not None:
+            stream = source.get_emoji(segment)
+            if stream is not None:
+                try:
+                    with Image.open(stream) as opened:
+                        raw = opened.convert("RGBA")
+                    try:
+                        emoji_height = max(
+                            1,
+                            round(math.ceil(raw.height / max(1, raw.width) * emoji_width)),
+                        )
+                        resized = raw.resize(
+                            (emoji_width, emoji_height),
+                            Image.Resampling.LANCZOS,
+                        )
+                    finally:
+                        raw.close()
+                    try:
+                        paste_x = round(cursor_x)
+                        paste_y = round(ink_center_y - emoji_height / 2.0 + emoji_offset_y)
+                        _alpha_composite_clipped(canvas, resized, (paste_x, paste_y))
+                    finally:
+                        resized.close()
+                    cursor_x += float(emoji_width)
+                    continue
+                except Exception as error:
+                    logger.debug(
+                        f"RollPig Noto Emoji 贴图绘制失败，回退普通文字: emoji={segment!r}, error={error}"
+                    )
+
+        if supports_ls:
+            drawer.text(
+                (cursor_x, baseline_y),
+                segment,
+                font=font,
+                fill=fill,
+                anchor="ls",
+                stroke_width=stroke_width,
+                stroke_fill=stroke_fill,
+            )
+        else:
+            drawer.text(
+                (cursor_x, position[1]),
+                segment,
+                font=font,
+                fill=fill,
+                stroke_width=stroke_width,
+                stroke_fill=stroke_fill,
+            )
+        cursor_x += _plain_segment_width(segment, font, drawer)
+
+
+def _measure_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> int:
+    """按实际像素测量文本宽度；Emoji 使用内置 Noto 贴图宽度计入。"""
+
+    if not text:
+        return 0
+    return int(round(measure_text_with_emoji(text, font, draw=draw)))
 
 
 def _text_height(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont) -> int:
@@ -459,7 +763,7 @@ ORPHAN_MIN_PREV_WIDTH_RATIO = 0.72
 
 
 def _has_emoji_candidate(text: str) -> bool:
-    """快速判断文本是否可能含 Emoji，避免普通中文卡片无谓加载 emoji 包。"""
+    """快速判断文本是否可能含 Emoji，避免普通中文卡片无谓触发分词。"""
 
     if any(symbol in text for symbol in EXTRA_EMOJI_SYMBOLS):
         return True
@@ -467,6 +771,7 @@ def _has_emoji_candidate(text: str) -> bool:
         return True
     return any(
         0x1F000 <= ord(char) <= 0x1FAFF
+        or 0x2300 <= ord(char) <= 0x23FF
         or 0x2600 <= ord(char) <= 0x27BF
         or 0x2B00 <= ord(char) <= 0x2BFF
         or ord(char) in (0x00A9, 0x00AE, 0x3030, 0x303D, 0x3297, 0x3299)
@@ -482,16 +787,66 @@ def _normalize_extra_emoji_symbols(text: str) -> str:
     return "".join(EXTRA_EMOJI_SYMBOLS.get(char, char) for char in text)
 
 
+def _should_render_emoji_match(segment: str, *, trailing_char: str = "") -> bool:
+    """筛选应走彩色贴图的 Emoji 匹配，避免误把普通 BMP 排版符号染成彩色 Emoji。"""
+
+    if not segment or trailing_char == _TEXT_PRESENTATION_SELECTOR or _TEXT_PRESENTATION_SELECTOR in segment:
+        return False
+    data = emoji_lib.EMOJI_DATA.get(segment)
+    if data is None:
+        return False
+    fully_qualified = emoji_lib.STATUS.get("fully_qualified", 2)
+    if int(data.get("status", 99)) <= fully_qualified:
+        return True
+    # ZWJ / keycap 组合与 SMP 表情区（U+1F000 起，如 🛡）按 Emoji 处理；
+    # BMP 无 FE0F 仅放行极少数明确的高频表情（❤/☺/☹/❣），保留 ♦/©/®/™/♥/↔/♂/♀ 原样文字渲染。
+    if "\u200d" in segment or "\u20e3" in segment:
+        return True
+    if ord(segment[0]) >= 0x1F000:
+        return True
+    return segment in _UNQUALIFIED_BMP_EMOJI_ALLOWLIST
+
+
+@lru_cache(maxsize=1)
+def _fallback_emoji_regex() -> re.Pattern[str]:
+    """极旧版 emoji 库缺少 analyze() 时的正则兜底。"""
+
+    candidates = [
+        seq
+        for seq in emoji_lib.EMOJI_DATA
+        if _should_render_emoji_match(seq)
+    ]
+    pattern = "|".join(re.escape(seq) for seq in sorted(candidates, key=len, reverse=True))
+    return re.compile(pattern)
+
+
 @lru_cache(maxsize=4096)
 def _emoji_spans(text: str) -> tuple[tuple[int, int], ...]:
-    """返回文本中的 Emoji 片段范围；与 pilmoji 使用同一套解析规则。"""
+    """返回文本中需要按彩色贴图渲染的 Emoji 片段范围。"""
 
     if not _has_emoji_candidate(text):
         return ()
 
     normalized_text = _normalize_extra_emoji_symbols(text)
+    spans: list[tuple[int, int]] = []
     try:
-        spans = [match.span() for match in EMOJI_REGEX.finditer(normalized_text)]
+        analyze = getattr(emoji_lib, "analyze", None)
+        if callable(analyze):
+            cursor = 0
+            for token in analyze(normalized_text, non_emoji=True, join_emoji=True):
+                segment = token.chars
+                end = cursor + len(segment)
+                if not isinstance(token.value, str):
+                    trailing = normalized_text[end] if end < len(normalized_text) else ""
+                    if _should_render_emoji_match(segment, trailing_char=trailing):
+                        spans.append((cursor, end))
+                cursor = end
+        else:
+            for match in _fallback_emoji_regex().finditer(normalized_text):
+                start, end = match.span()
+                trailing = normalized_text[end] if end < len(normalized_text) else ""
+                if _should_render_emoji_match(match.group(0), trailing_char=trailing):
+                    spans.append((start, end))
     except Exception as error:
         logger.debug(f"RollPig Emoji 分段失败，回退普通文字: text={text!r}, error={error}")
         return ()
@@ -1506,49 +1861,42 @@ def _draw_text_at_x(
     *,
     align_by_baseline: bool = False,
 ) -> None:
-    """在指定横坐标绘制单行文本，透明支持 Noto Color Emoji。"""
+    """在指定横坐标绘制单行文本，透明支持内置 Noto Color Emoji 混排。"""
 
     if not text:
         return
 
     draw = ImageDraw.Draw(canvas)
-    if _has_emoji_candidate(text):
-        source = get_noto_emoji_source()
-        if source is not None:
-            try:
-                render_text = _normalize_extra_emoji_symbols(text)
-                _, measured_height = pilmoji_getsize(
-                    render_text,
-                    font=font,
-                    spacing=0,
-                    emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                )
-                text_y = _font_line_top(font, y, line_height) if align_by_baseline else int(y + (line_height - measured_height) / 2)
-                with Pilmoji(
-                    canvas,
-                    source=source,
-                    render_discord_emoji=False,
-                    emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                    emoji_position_offset=EMOJI_POSITION_OFFSET,
-                ) as pilmoji:
-                    pilmoji.text(
-                        (x, text_y),
-                        render_text,
-                        fill=fill,
-                        font=font,
-                        emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                        emoji_position_offset=EMOJI_POSITION_OFFSET,
-                    )
-                return
-            except Exception as error:
-                logger.debug(f"RollPig pilmoji 文本绘制失败，回退普通绘制: text={text!r}, error={error}")
-
-    bbox = draw.textbbox((0, 0), text, font=font)
-    text_h = max(1, bbox[3] - bbox[1])
+    emoji_source = get_noto_emoji_source() if _has_emoji_candidate(text) else None
+    has_emoji = _has_renderable_emoji(text, emoji_source)
     if align_by_baseline:
         text_y = _font_line_top(font, y, line_height)
     else:
+        if has_emoji:
+            # 含 Emoji 的标题/副标题：若有普通文字则按普通文字 bbox 居中，保持与无 Emoji 卡片同高；
+            # 若为纯 Emoji 则按中文标准字样“国”居中，避免空字形偏移。
+            plain_parts = "".join(
+                segment for is_emoji, segment in _split_emoji_runs(text) if not is_emoji
+            )
+            sample = plain_parts if plain_parts.strip() else "国"
+        else:
+            sample = text
+        bbox = draw.textbbox((0, 0), sample, font=font)
+        text_h = max(1, bbox[3] - bbox[1])
         text_y = int(y + (line_height - text_h) / 2 - bbox[1])
+
+    if has_emoji:
+        draw_text_with_emoji(
+            canvas,
+            draw,
+            (x, text_y),
+            text,
+            font=font,
+            fill=fill,
+            anchor="la",
+        )
+        return
+
     draw.text((x, text_y), text, fill=fill, font=font)
 
 
@@ -1602,12 +1950,9 @@ def _measure_cluster_width(
 ) -> float:
     """测量单个两端对齐单元的浮点宽度，供累积排版精确贴齐右边界。"""
 
-    if has_emoji_source and _has_emoji_candidate(cluster):
-        return float(_measure_text(draw, cluster, font))
-    try:
-        return float(draw.textlength(cluster, font=font))
-    except Exception:
-        return float(_measure_text(draw, cluster, font))
+    if has_emoji_source and _emoji_spans(cluster):
+        return measure_text_with_emoji(cluster, font, draw=draw)
+    return _plain_segment_width(cluster, font, draw)
 
 
 def _draw_justified_text_line(
@@ -1646,7 +1991,7 @@ def _draw_justified_text_line(
     if not expandable:
         expandable = list(range(len(clusters) - 1))
 
-    emoji_source = get_noto_emoji_source() if _has_emoji_candidate(text) else None
+    emoji_source = get_noto_emoji_source() if _emoji_spans(text) else None
     widths = [
         _measure_cluster_width(draw, cluster, font, has_emoji_source=emoji_source is not None)
         for cluster in clusters
@@ -1660,38 +2005,19 @@ def _draw_justified_text_line(
     text_y = _font_line_top(font, y, line_height)
     cursor_x = float(x_left)
 
-    if emoji_source is not None:
-        try:
-            with Pilmoji(
-                canvas,
-                source=emoji_source,
-                render_discord_emoji=False,
-                emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                emoji_position_offset=EMOJI_POSITION_OFFSET,
-            ) as pilmoji:
-                for idx, cluster in enumerate(clusters):
-                    if _has_emoji_candidate(cluster):
-                        pilmoji.text(
-                            (round(cursor_x), text_y),
-                            _normalize_extra_emoji_symbols(cluster),
-                            fill=fill,
-                            font=font,
-                            emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                            emoji_position_offset=EMOJI_POSITION_OFFSET,
-                        )
-                    else:
-                        draw.text((round(cursor_x), text_y), cluster, fill=fill, font=font)
-                    cursor_x += widths[idx]
-                    if idx in expand_set:
-                        cursor_x += per_gap
-            return
-        except Exception as error:
-            logger.debug(f"RollPig 两端对齐 pilmoji 绘制失败，回退普通左对齐: text={text!r}, error={error}")
-            _draw_text_at_x(canvas, text, font, x_left, y, line_height, fill, align_by_baseline=True)
-            return
-
     for idx, cluster in enumerate(clusters):
-        draw.text((round(cursor_x), text_y), cluster, fill=fill, font=font)
+        if emoji_source is not None and _emoji_spans(cluster):
+            draw_text_with_emoji(
+                canvas,
+                draw,
+                (round(cursor_x), text_y),
+                cluster,
+                font=font,
+                fill=fill,
+                anchor="la",
+            )
+        else:
+            draw.text((round(cursor_x), text_y), cluster, fill=fill, font=font)
         cursor_x += widths[idx]
         if idx in expand_set:
             cursor_x += per_gap
@@ -1820,15 +2146,18 @@ def _prepare_card_without_avatar(
             )
 
     extra_texts = [credit_info.kicker, *credit_lines] if has_footer and credit_info is not None else []
-    contains_emoji = any(
-        _has_emoji_candidate(text)
-        for text in (layout.name_line, layout.desc_line, *layout.analysis_lines, *extra_texts)
+    all_texts = (layout.name_line, layout.desc_line, *layout.analysis_lines, *extra_texts)
+    emoji_source = (
+        get_noto_emoji_source()
+        if any(_has_emoji_candidate(text) for text in all_texts)
+        else None
     )
+    emoji_enabled = any(_has_renderable_emoji(text, emoji_source) for text in all_texts)
     return _PreparedCard(
         canvas=canvas,
         layout=layout,
         avatar_y=start_y,
-        emoji_enabled=contains_emoji and get_noto_emoji_source() is not None,
+        emoji_enabled=emoji_enabled,
     )
 
 
@@ -2193,6 +2522,7 @@ def clear_card_renderer_caches() -> None:
         _load_avatar_cached,
         _load_font,
         _emoji_spans,
+        _fallback_emoji_regex,
         _card_render_asset_signature,
     ):
         cached_function.cache_clear()

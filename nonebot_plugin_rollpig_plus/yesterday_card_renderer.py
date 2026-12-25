@@ -11,7 +11,6 @@ import re
 import shutil
 import threading
 from collections import Counter
-from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from io import BytesIO
@@ -20,8 +19,6 @@ from typing import Literal, Sequence
 
 from nonebot.log import logger
 import nonebot_plugin_localstore as localstore
-from pilmoji import Pilmoji
-from pilmoji.helpers import getsize as pilmoji_getsize
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageSequence
 
 from .card_renderer import (
@@ -29,14 +26,14 @@ from .card_renderer import (
     GIF_ABSOLUTE_MAX_SOURCE_FRAMES,
     GIF_MAX_DECODE_WORK_PIXELS,
     GIF_PALETTE_SAMPLE_SIZE,
+    _emoji_spans,
     _gif_frame_groups,
-    _has_emoji_candidate,
     _normalize_gif_duration,
-    _normalize_extra_emoji_symbols,
     _resolve_font_path,
     _tokenize_text,
-    get_noto_emoji_source,
+    draw_text_with_emoji,
     load_truetype_font,
+    measure_text_with_emoji,
 )
 from .catalog_renderer import catalog_render_budget
 from .config import plugin_config
@@ -59,7 +56,7 @@ YESTERDAY_CARD_DEFAULT_BODY_FONT = PACKAGE_RESOURCE_DIR / "fonts" / "SourceHanSa
 YESTERDAY_CARD_WIDTH = 720
 YESTERDAY_CARD_SUPERSAMPLE = 3
 YESTERDAY_CARD_DISK_CACHE_MAX_BYTES = 64 * 1024 * 1024
-YESTERDAY_CARD_CACHE_VERSION = 3
+YESTERDAY_CARD_CACHE_VERSION = 4
 YESTERDAY_CARD_CACHE_MAGIC = b"ROLLPIG-YESTERDAY-CACHE-V2\n"
 YESTERDAY_CARD_CACHE_HEADER_MAX_BYTES = 4096
 YESTERDAY_CARD_CACHE_DIR = localstore.get_plugin_cache_dir() / "yesterday_cards"
@@ -459,7 +456,7 @@ class PillowCardRenderer:
             for match in _BRACKETED_NAME_PATTERN.finditer(normalized):
                 if match.start() > cursor:
                     span_tokens.extend(_tokenize_text(normalized[cursor : match.start()]))
-                # 昵称整体测量和换行；其中的 Emoji 交给 Pilmoji 混排。
+                # 昵称整体测量和换行；其中的 Emoji 交给内置 Noto 混排绘制。
                 span_tokens.append(match.group(0))
                 cursor = match.end()
             if cursor < len(normalized):
@@ -470,22 +467,7 @@ class PillowCardRenderer:
 
     def _token_width(self, token: _StyledToken, role: Literal["display", "body"], unit: float) -> float:
         font = self._font(role, token.size, unit)
-        if _has_emoji_candidate(token.text) and get_noto_emoji_source() is not None:
-            try:
-                render_text = _normalize_extra_emoji_symbols(token.text)
-                width, _height = pilmoji_getsize(
-                    render_text,
-                    font=font,
-                    spacing=0,
-                    emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                )
-                return float(width)
-            except Exception as error:
-                logger.debug(
-                    "RollPig 昨日卡片 Emoji 测量失败，回退字体宽度: "
-                    f"text={token.text!r} error={error}"
-                )
-        return float(font.getlength(token.text))
+        return measure_text_with_emoji(token.text, font, emoji_scale_factor=EMOJI_SCALE_FACTOR)
 
     def _split_oversized_token(
         self,
@@ -498,7 +480,7 @@ class PillowCardRenderer:
 
         pieces: list[_StyledToken] = []
         buffer = ""
-        units = _tokenize_text(token.text) if _has_emoji_candidate(token.text) else list(token.text)
+        units = _tokenize_text(token.text) if _emoji_spans(token.text) else list(token.text)
         for text_unit in units:
             candidate = _StyledToken(buffer + text_unit, token.color, token.size)
             if buffer and self._token_width(candidate, role, unit) > max_width_px:
@@ -588,74 +570,42 @@ class PillowCardRenderer:
         """用统一基线绘制富文本；不同字号在同一行时不会上下漂移。"""
 
         lines = self._layout_text(spans, role, default_size, box.width, unit)
-        has_emoji = any(
-            _has_emoji_candidate(token.text)
-            for line in lines
-            for token in line.tokens
-        )
-        emoji_source = get_noto_emoji_source() if has_emoji else None
-        emoji_context = (
-            Pilmoji(
-                canvas,
-                source=emoji_source,
-                draw=draw,
-                render_discord_emoji=False,
-                emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                emoji_position_offset=(0, self._px(-2, unit)),
-            )
-            if emoji_source is not None
-            else nullcontext(None)
-        )
 
-        with emoji_context as emoji_drawer:
-            for line_index, line in enumerate(lines):
-                if align == "center":
-                    cursor_x = box.x * unit + (box.width * unit - line.width_px) / 2
-                elif align == "right":
-                    cursor_x = box.right * unit - line.width_px
+        for line_index, line in enumerate(lines):
+            if align == "center":
+                cursor_x = box.x * unit + (box.width * unit - line.width_px) / 2
+            elif align == "right":
+                cursor_x = box.right * unit - line.width_px
+            else:
+                cursor_x = box.x * unit
+
+            max_size = max((token.size for token in line.tokens), default=default_size)
+            reference_font = self._font(role, max_size, unit)
+            ascent, descent = reference_font.getmetrics()
+            line_top = (box.y + line_index * line_height) * unit
+            baseline = line_top + (line_height * unit - ascent - descent) / 2 + ascent
+            for token in line.tokens:
+                font = self._font(role, token.size, unit)
+                if _emoji_spans(token.text):
+                    draw_text_with_emoji(
+                        canvas,
+                        draw,
+                        (cursor_x, baseline),
+                        token.text,
+                        font=font,
+                        fill=(*token.color, 255),
+                        anchor="ls",
+                        emoji_scale_factor=EMOJI_SCALE_FACTOR,
+                    )
                 else:
-                    cursor_x = box.x * unit
-
-                max_size = max((token.size for token in line.tokens), default=default_size)
-                reference_font = self._font(role, max_size, unit)
-                ascent, descent = reference_font.getmetrics()
-                line_top = (box.y + line_index * line_height) * unit
-                baseline = line_top + (line_height * unit - ascent - descent) / 2 + ascent
-                for token in line.tokens:
-                    font = self._font(role, token.size, unit)
-                    if emoji_drawer is not None and _has_emoji_candidate(token.text):
-                        try:
-                            token_ascent, _token_descent = font.getmetrics()
-                            emoji_drawer.text(
-                                (int(round(cursor_x)), int(round(baseline - token_ascent))),
-                                _normalize_extra_emoji_symbols(token.text),
-                                fill=(*token.color, 255),
-                                font=font,
-                                spacing=0,
-                                emoji_scale_factor=EMOJI_SCALE_FACTOR,
-                                emoji_position_offset=(0, self._px(-2, unit)),
-                            )
-                        except Exception as error:
-                            logger.debug(
-                                "RollPig 昨日卡片 Emoji 绘制失败，回退普通字体: "
-                                f"text={token.text!r} error={error}"
-                            )
-                            draw.text(
-                                (cursor_x, baseline),
-                                token.text,
-                                font=font,
-                                fill=(*token.color, 255),
-                                anchor="ls",
-                            )
-                    else:
-                        draw.text(
-                            (cursor_x, baseline),
-                            token.text,
-                            font=font,
-                            fill=(*token.color, 255),
-                            anchor="ls",
-                        )
-                    cursor_x += self._token_width(token, role, unit)
+                    draw.text(
+                        (cursor_x, baseline),
+                        token.text,
+                        font=font,
+                        fill=(*token.color, 255),
+                        anchor="ls",
+                    )
+                cursor_x += self._token_width(token, role, unit)
 
 
 # ================================ 动态布局计算 ================================ #

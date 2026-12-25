@@ -7,7 +7,7 @@ rendering stable in offline or Docker environments.
 
 - Source: [googlefonts/noto-emoji](https://github.com/googlefonts/noto-emoji)
 - Bundled path: `nonebot_plugin_rollpig_plus/resource/emoji/google-emoji.zip`
-- Usage: offline color Emoji rendering for Pillow cards via `pilmoji`
+- Usage: offline color Emoji rendering for Pillow cards using `emoji` tokenization and Pillow alpha compositing
 - Change note: assets are repackaged into a ZIP archive for distribution; image
   content is not intentionally modified by this project.
 - License: Depending on the specific resource and Google's repository revisions, these assets are licensed under either the **SIL Open Font License, Version 1.1** or the **Apache License, Version 2.0**. Copies of both are provided at `LICENSES/OFL-1.1.txt` and `LICENSES/Apache-2.0.txt`.
@@ -45,8 +45,8 @@ rendering stable in offline or Docker environments.
 - License: **SIL Open Font License, Version 1.1**. A copy is provided at
   `LICENSES/OFL-1.1.txt`.
 
-## pilmoji
+## emoji
 
-- Source: [jay3332/pilmoji](https://github.com/jay3332/pilmoji)
-- Usage: text drawing helper that composes Emoji image assets into Pillow output.
-- License: see the upstream package metadata distributed with `pilmoji`.
+- Source: [carpedm20/emoji](https://github.com/carpedm20/emoji)
+- Usage: Unicode Emoji sequence tokenization for matching bundled Google Noto Emoji assets.
+- License: see the upstream package metadata distributed with `emoji`.

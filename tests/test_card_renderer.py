@@ -190,9 +190,145 @@ class PigCardTypographyTests(unittest.TestCase):
         }
         prepared = card_module._prepare_card_without_avatar(emoji_pig)
         try:
-            self.assertGreaterEqual(len(prepared.layout.analysis_lines), 2)
+            self.assertGreaterEqual(len(prepared.layout.analysis_lines), 3)
+            self.assertTrue(prepared.emoji_enabled)
+            y_analysis = (
+                prepared.avatar_y
+                + card_module.AVATAR_SIZE
+                + card_module.NAME_MARGIN_TOP
+                + card_module.NAME_LINE_HEIGHT
+                + card_module.DESC_MARGIN_TOP
+                + card_module.DESC_LINE_HEIGHT
+                + card_module.ANALYSIS_MARGIN_TOP
+            )
+            lh = prepared.layout.analysis_line_height
+            # 第 1 行两端对齐中的 🐷 粉色像素垂直中心必须落在第 1 行行高内，不得掉到第 2 行。
+            pink_ys = [
+                y
+                for y in range(y_analysis, y_analysis + lh * 2)
+                for x in range(40, 760)
+                if (px := prepared.canvas.getpixel((x, y)))[0] > 235 and px[1] < 200 and px[2] < 200
+            ]
+            self.assertTrue(pink_ys)
+            emoji_center_y = (min(pink_ys) + max(pink_ys)) / 2.0
+            line1_center_y = y_analysis + lh / 2.0
+            self.assertLessEqual(abs(emoji_center_y - line1_center_y), 6.0)
         finally:
             prepared.canvas.close()
+
+    def test_emoji_spans_preserve_bmp_typography_and_keep_common_unqualified_emoji(self):
+        # 常规 BMP 排版符号及显式文本变体 (\ufe0e) 不应被误判为彩色贴图。
+        for plain_symbol in ("♦", "♠", "♣", "♥", "©", "®", "™", "↔", "♂", "♀", "♥︎", "❤︎"):
+            with self.subTest(plain_symbol=plain_symbol):
+                self.assertEqual(card_module._emoji_spans(f"测试{plain_symbol}文本"), ())
+
+        # 标准 Emoji、ZWJ、keycap、SMP 无 FE0F (🛡)、高频 BMP 无 FE0F (❤/☺) 与 ♪ 映射均应命中。
+        for rendered_emoji in ("🐖", "❤️", "❤", "🛡", "🛡️", "☺", "👨‍👩‍👧‍👦", "🏳️‍🌈", "#️⃣", "♪"):
+            with self.subTest(rendered_emoji=rendered_emoji):
+                spans = card_module._emoji_spans(f"前{rendered_emoji}后")
+                self.assertEqual(spans, ((1, 1 + len(rendered_emoji)),))
+
+    def test_pure_emoji_and_mixed_emoji_share_vertical_center(self):
+        font = card_module._load_font(28)
+        with (
+            Image.new("RGBA", (320, 100), (255, 255, 255, 255)) as mixed_canvas,
+            Image.new("RGBA", (320, 100), (255, 255, 255, 255)) as pure_canvas,
+        ):
+            card_module.draw_text_with_emoji(
+                mixed_canvas,
+                ImageDraw.Draw(mixed_canvas),
+                (20, 30),
+                "大🐷测试",
+                font=font,
+                fill=(40, 40, 40, 255),
+                anchor="la",
+            )
+            card_module.draw_text_with_emoji(
+                pure_canvas,
+                ImageDraw.Draw(pure_canvas),
+                (20, 30),
+                "🐷",
+                font=font,
+                fill=(40, 40, 40, 255),
+                anchor="la",
+            )
+            mixed_pink_ys = [
+                y
+                for y in range(mixed_canvas.height)
+                for x in range(mixed_canvas.width)
+                if (px := mixed_canvas.getpixel((x, y)))[0] > 235 and px[1] < 200 and px[2] < 200
+            ]
+            pure_pink_ys = [
+                y
+                for y in range(pure_canvas.height)
+                for x in range(pure_canvas.width)
+                if (px := pure_canvas.getpixel((x, y)))[0] > 235 and px[1] < 200 and px[2] < 200
+            ]
+            self.assertTrue(mixed_pink_ys)
+            self.assertTrue(pure_pink_ys)
+            self.assertEqual(
+                (min(mixed_pink_ys), max(mixed_pink_ys)),
+                (min(pure_pink_ys), max(pure_pink_ys)),
+            )
+
+    def test_catalog_pure_emoji_name_stays_centered_at_mm_anchor(self):
+        from nonebot_plugin_rollpig_plus import catalog_pillow_renderer as catalog_module
+
+        res_dir = card_module.RESOURCE_DIR
+        renderer = catalog_module.CatalogRenderer(
+            res_dir / "catalog_base.jpg",
+            res_dir / "fonts" / "SourceHanSansSC-Medium.otf",
+            scale_factor=2.0,
+        )
+        font = renderer._font(15)
+        with Image.new("RGBA", (240, 120), (255, 255, 255, 255)) as canvas:
+            renderer._draw_text(
+                canvas,
+                (120, 60),
+                "🐷",
+                font=font,
+                fill=(85, 73, 127, 255),
+                anchor="mm",
+            )
+            pink_ys = [
+                y
+                for y in range(canvas.height)
+                for x in range(canvas.width)
+                if (px := canvas.getpixel((x, y)))[0] > 235 and px[1] < 200 and px[2] < 200
+            ]
+            self.assertTrue(pink_ys)
+            emoji_center_y = (min(pink_ys) + max(pink_ys)) / 2.0
+            self.assertLessEqual(abs(emoji_center_y - 60.0), 4.0)
+
+    def test_single_line_primitives_flatten_newlines_and_report_missing_emoji_accurately(self):
+        font = card_module._load_font(24)
+        with Image.new("RGBA", (280, 90), (255, 255, 255, 255)) as canvas:
+            # 含换行符的未清洗昵称在 anchor="lt" 下也不应抛多行锚点异常。
+            card_module.draw_text_with_emoji(
+                canvas,
+                ImageDraw.Draw(canvas),
+                (16, 20),
+                "大\n🐷\r\n测试",
+                font=font,
+                fill=(40, 40, 40, 255),
+                anchor="lt",
+            )
+            self.assertEqual(
+                card_module.measure_text_with_emoji("大\n🐷\r\n测试", font),
+                card_module.measure_text_with_emoji("大 🐷 测试", font),
+            )
+
+        # 图包缺图时应降级普通文字并将 emoji_enabled 置为 False。
+        source = card_module.get_noto_emoji_source()
+        self.assertIsNotNone(source)
+        with patch.object(source, "has_emoji", return_value=False), patch.object(source, "get_emoji", return_value=None):
+            prepared = card_module._prepare_card_without_avatar(
+                {"name": "测试猪", "description": "缺图回退", "analysis": "测试🐷回退普通字体。"}
+            )
+            try:
+                self.assertFalse(prepared.emoji_enabled)
+            finally:
+                prepared.canvas.close()
 
 
 if __name__ == "__main__":
